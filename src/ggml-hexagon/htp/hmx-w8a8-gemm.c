@@ -29,6 +29,7 @@ struct w8a8_panel {
     uint32_t ld;
     const float* row_scales;
     const int32_t* correction;
+    const float* output_bias;
 };
 
 static inline void read_accumulator(uint8_t* out, const uint32_t* bias) {
@@ -88,10 +89,14 @@ static void multiply_panel(void* arg) {
     (void)*(volatile uint8_t*)(p->digits + last - 1);
 }
 
-static inline void store_scaled(float* dst, HVX_Vector value, HVX_Vector scale, HVX_Vector row_scale, HVX_Vector correction) {
-    value                   = Q6_Vw_vadd_VwVw(value, correction);
-    scale                   = hvx_vec_mul_f32_f32(scale, row_scale);
-    const HVX_Vector result = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+static inline void store_scaled(float* dst, HVX_Vector value, HVX_Vector scale, HVX_Vector row_scale,
+                                HVX_Vector correction, const float* bias) {
+    value = Q6_Vw_vadd_VwVw(value, correction);
+    scale = hvx_vec_mul_f32_f32(scale, row_scale);
+    HVX_Vector result = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+    if (bias) {
+        result = hvx_vec_add_f32_f32(result, hvx_vmemu(bias));
+    }
     asm volatile("vmem(%0+#0):nt = %1" ::"r"(dst), "v"(result)
                  : "memory");
 }
@@ -122,16 +127,17 @@ static void write_panel(unsigned int nth, unsigned int ith, void* arg) {
             const HVX_VectorPair zw     = Q6_W_vshuff_VVR(Q6_V_hi_W(y), Q6_V_hi_W(x), -2);
             const HVX_Vector scale      = *(const HVX_Vector*)(p->scales + c * 32);
             const HVX_Vector correction = *(const HVX_Vector*)(p->correction + c * 32);
+            const float* bias           = p->output_bias ? p->output_bias + c * 32 : NULL;
             float* dst                  = p->dst + (size_t)r * 4 * p->ld + c * 32;
-            store_scaled(dst, Q6_V_lo_W(uv), scale, row_scale[0], correction);
+            store_scaled(dst, Q6_V_lo_W(uv), scale, row_scale[0], correction, bias);
             if (remaining > 1) {
-                store_scaled(dst + p->ld, Q6_V_hi_W(uv), scale, row_scale[1], correction);
+                store_scaled(dst + p->ld, Q6_V_hi_W(uv), scale, row_scale[1], correction, bias);
             }
             if (remaining > 2) {
-                store_scaled(dst + 2 * p->ld, Q6_V_lo_W(zw), scale, row_scale[2], correction);
+                store_scaled(dst + 2 * p->ld, Q6_V_lo_W(zw), scale, row_scale[2], correction, bias);
             }
             if (remaining > 3) {
-                store_scaled(dst + 3 * p->ld, Q6_V_hi_W(zw), scale, row_scale[3], correction);
+                store_scaled(dst + 3 * p->ld, Q6_V_hi_W(zw), scale, row_scale[3], correction, bias);
             }
         }
     }
@@ -153,6 +159,7 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     const float* activation_tail = tail ? htp_tensor_data(tail) : NULL;
     const uint8_t* b             = htp_tensor_data(w);
     const float* scale           = htp_tensor_data(octx->src[2]);
+    const float* output_bias     = octx->src[4] ? htp_tensor_data(octx->src[4]) : NULL;
     const uint32_t k = w->ne[0], n = w->ne[1], k0 = x->ne[0];
     const int32_t* correction = (const int32_t*)(b + (size_t)k * n);
     const uint32_t m          = x->ne[1] * x->ne[2] * x->ne[3];
@@ -283,6 +290,7 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
                 .scales     = scales + j * TILE_COLS,
                 .row_scales = row_scales,
                 .correction = col_correction + j * TILE_COLS,
+                .output_bias = output_bias ? output_bias + j * TILE_COLS : NULL,
                 .mt         = im,
                 .rows       = rows,
                 .nt         = width,

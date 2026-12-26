@@ -790,13 +790,15 @@ static int execute_op_binary(struct htp_ops_context * octx) {
 
     bool is_transposed = (src0->nb[1] < src0_row_size || src1->nb[1] < src1_row_size || dst->nb[1] < dst_row_size);
 
+    // A separate broadcast row for each plane needs per-plane indexing.
+    const bool single_row = src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
     bool is_same_shape = !is_add_id && !is_scalar && !is_transposed &&
                (src1->ne[0] == src0->ne[0] && src0->ne[0] % VLEN == 0) &&
-               (src1->ne[1] == src0->ne[1] || src1->ne[1] == 1) &&
+               (src1->ne[1] == src0->ne[1] || single_row) &&
                (src1->ne[2] == src0->ne[2] || src1->ne[2] == 1) &&
                (src1->ne[3] == src0->ne[3] || src1->ne[3] == 1);
 
-    bool is_row_bcast = is_same_shape && (src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1);
+    bool is_row_bcast = is_same_shape && single_row;
     bool is_complex   = !is_add_id && !is_scalar && !is_same_shape && (src1->ne[0] == src0->ne[0]);
     bool is_repeat    = !is_add_id && !is_scalar && !is_same_shape && (src1->ne[0] != src0->ne[0]);
 

@@ -6055,23 +6055,23 @@ static bool ggml_hexagon_supported_qknorm_rope(const struct ggml_tensor * op) {
     const struct ggml_tensor * src    = op->src[0];
     const struct ggml_tensor * weight = op->src[1];
     const struct ggml_tensor * theta  = op->src[2];
-    if (!src || !weight || !theta ||
-        src->type != GGML_TYPE_F32 || weight->type != GGML_TYPE_F32 ||
+    if (!src || !theta || src->type != GGML_TYPE_F32 ||
         theta->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
 
     const int64_t head_dim = src->ne[0];
+    if (weight && (weight->type != GGML_TYPE_F32 || ggml_nelements(weight) != head_dim || !ggml_is_contiguous(weight))) {
+        return false;
+    }
     return head_dim > 0 && head_dim <= 256 && head_dim % 64 == 0 &&
            src->ne[1] > 0 && src->ne[2] > 0 && src->ne[3] > 0 &&
-           ggml_nelements(weight) == head_dim &&
            ggml_nelements(theta) >= src->ne[2] * 2 * head_dim &&
            src->nb[0] == sizeof(float) &&
            src->nb[1] % sizeof(float) == 0 &&
            src->nb[2] % sizeof(float) == 0 &&
            src->nb[3] % sizeof(float) == 0 &&
-           ggml_is_contiguous(weight) && ggml_is_contiguous(theta) &&
-           ggml_is_contiguous(op) &&
+           ggml_is_contiguous(theta) && ggml_is_contiguous(op) &&
            op->ne[0] == head_dim && op->ne[1] == src->ne[2] &&
            op->ne[2] == src->ne[1] * src->ne[3] && op->ne[3] == 1;
 }
@@ -6510,6 +6510,19 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     node.node->src[0], node.node->src[1], node.node,
                     (struct htp_mm_kernel_params *)node.kernel_params
                 );
+            } else if (node.opcode == HTP_OP_MUL_MAT_CONVROT && ggml_get_op_params_i32(n, 1) == 8 &&
+                       ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_ADD) &&
+                       ggml_can_fuse(graph, i, { GGML_OP_MUL_MAT_CONVROT, GGML_OP_ADD })) {
+                ggml_tensor * add  = graph->nodes[i + 1];
+                ggml_tensor * bias = add->src[1];
+                if (add->src[0] == n && add->data == n->data && bias->type == GGML_TYPE_F32 &&
+                    ggml_is_vector(bias) && ggml_is_contiguous(bias) && bias->ne[0] == n->ne[0]) {
+                    node.add_fused(add);
+                    node.inputs.resize(5);
+                    node.inputs[3] = n->src[3]; // optional activation tail
+                    node.inputs[4] = bias;
+                    ++i;
+                }
             } else if (node.opcode == HTP_OP_MUL_MAT_SEGMENTED) {
                 ggml_hexagon_precompute_segmented_matmul_params(sess,
                     node.node->src[0], node.node->src[1], node.node->src[2], node.node,

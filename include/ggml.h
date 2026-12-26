@@ -1420,6 +1420,7 @@ extern "C" {
             struct ggml_tensor  * a,
             float                 eps);
 
+    // Pass NULL for weight to apply only interleaved RoPE and the output transpose.
     GGML_API struct ggml_tensor * ggml_qknorm_rope(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

@@ -3231,9 +3231,8 @@ struct ggml_tensor * ggml_qknorm_rope(
         struct ggml_tensor  * theta,
         float                 eps) {
     GGML_ASSERT(a->type == GGML_TYPE_F32);
-    GGML_ASSERT(weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(!weight || (weight->type == GGML_TYPE_F32 && ggml_nelements(weight) == a->ne[0]));
     GGML_ASSERT(theta->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_nelements(weight) == a->ne[0]);
     GGML_ASSERT(ggml_nelements(theta) >= a->ne[2] * 2 * a->ne[0]);
 
     const int64_t ne[3] = { a->ne[0], a->ne[2], a->ne[1] * a->ne[3] };
