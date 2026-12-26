@@ -22,6 +22,7 @@ extern "C" {
 
 #define HVX_FA_DMA_CACHE_SIZE  128
 #define HMX_FA_DMA_CACHE_SIZE  4
+#define HMX_FA_SOFTMAX_TILES   4  // score tiles processed together by fa_softmax_pairs
 
 
 #define HTP_FA_M_INITIAL_VAL  -10000.0f
@@ -67,8 +68,8 @@ struct htp_fa_kernel_params {
     union {
         struct {
             uint32_t g_br;
-            uint32_t row_buf_stride;
-            uint32_t mask_buf_row_stride;
+            uint32_t inplace_softmax;
+            uint32_t kv_cache_rows;  // 0 for streaming, otherwise padded K/V length
             int32_t  mask_broadcast;
             int32_t  pipeline;
             struct fastdiv_values div_G;
@@ -97,8 +98,7 @@ static_assert(sizeof(struct htp_fa_kernel_params) <= 128, "htp_fa_kernel_params 
 //
 // All fields are byte offsets / byte sizes -- no HVX_Vector type is named here so the
 // header stays host-includable. The device casts (base + off_*) to the proper type.
-// An offset of 0 marks a region that is not allocated for this configuration (only
-// off_v_tiles[1], which exists only when pipelining); the device sets such pointers NULL.
+// Unused optional buffers have offset zero and are mapped to NULL on the device.
 struct hmx_fa_vtcm_layout {
     // Byte offsets from vtcm_base for each region.
     size_t off_q_tiles;
@@ -114,8 +114,6 @@ struct hmx_fa_vtcm_layout {
     size_t off_d_inv_l;
     size_t off_m_vec;
     size_t off_l_vec;
-    size_t off_s_rowmax;
-    size_t off_p_rowsum;
     size_t off_row_bufs;
     size_t off_hmx_scales_id;
     size_t off_hmx_scales_qk;
@@ -143,12 +141,13 @@ struct hmx_fa_vtcm_layout {
 
 static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
                                        size_t gqa_factor, size_t DK, size_t DV,
-                                       size_t Br, size_t Bc, size_t n_threads, bool pipeline, bool is_q_fp32) {
+                                       size_t Br, size_t Bc, size_t n_threads, bool pipeline, bool is_q_fp32, bool inplace, size_t cache_rows) {
     const size_t g_br         = hex_align_up(gqa_factor * Br, HMX_FP16_TILE_N_ROWS);
     const size_t q_tile_size  = hex_align_up(g_br * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t o_tile_size  = hex_align_up(g_br * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t k_tile_size  = hex_align_up(Bc   * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
-    const size_t v_tile_size  = hex_align_up(Bc   * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
+    const size_t kv_rows      = cache_rows ? cache_rows : Bc;
+    const size_t k_tile_size  = hex_align_up(kv_rows * DK   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
+    const size_t v_tile_size  = hex_align_up(kv_rows * DV   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
     const size_t s_tile_size  = hex_align_up(g_br * Bc   * sizeof(__fp16), HTP_FA_HMX_TILE_SIZE);
 
     // The rescale matrices are diagonal: the HMX kernels only ever load the g_br/32
@@ -161,10 +160,10 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     const size_t k_dma_size   = hex_align_up(Bc * hex_round_up(DK * sizeof(__fp16), 128), 128);
     const size_t v_dma_size   = hex_align_up(Bc * hex_round_up(DV * sizeof(__fp16), 128), 128);
     const size_t col_vec_size = hex_align_up(g_br * sizeof(float),  256);
-    const size_t row_vec_size = hex_align_up(Bc   * sizeof(__fp16), 256);
+    const size_t row_vec_size = inplace ? 0 : hex_align_up(Bc * sizeof(__fp16), 256);
     const size_t m_line_size  = hex_align_up(Bc   * sizeof(__fp16), 128);
     const size_t m_buf_slot   = hex_align_up(Br * m_line_size, 256);
-    const size_t m_buf_size   = m_buf_slot * HMX_FA_DMA_CACHE_SIZE;
+    const size_t m_buf_size   = inplace ? 0 : m_buf_slot * HMX_FA_DMA_CACHE_SIZE;
     const size_t slopes_size  = hex_align_up(g_br * sizeof(__fp16), 128);
 
     size_t off = 0;
@@ -177,27 +176,31 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
     VTCM_LAYOUT_ALLOC_OPTIONAL(off, off_d_tiles[1], d_tile_size, pipeline);
     VTCM_LAYOUT_ALLOC(off, off_d_inv_l,       d_tile_size);
 
-    // Group B & C share start offset (Group B tiles must be 2KB aligned)
+    // Group B tiles must be 2KB aligned
     size_t off_group_b_c = hex_align_up(off, HTP_FA_HMX_TILE_SIZE);
 
-    // Group B: Compute-only buffers
+    // Group B: Packed K/V and compute buffers
     size_t off_group_b = off_group_b_c;
-    VTCM_LAYOUT_ALLOC(off_group_b, off_k_tiles[0],    k_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_tiles[1], k_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_v_tiles[0],    v_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_tiles[1], v_tile_size, pipeline);
+    VTCM_LAYOUT_ALLOC(off_group_b, off_k_tiles[0], k_tile_size);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_k_tiles[1], k_tile_size, pipeline && !cache_rows);
+    VTCM_LAYOUT_ALLOC(off_group_b, off_v_tiles[0], v_tile_size);
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_v_tiles[1], v_tile_size, pipeline && !cache_rows);
     VTCM_LAYOUT_ALLOC(off_group_b, off_s_tiles[0],    s_tile_size);
     VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_s_tiles[1], s_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_p_tiles[0],    s_tile_size);
-    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_tiles[1], s_tile_size, pipeline);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_s_rowmax,      col_vec_size);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_p_rowsum,      col_vec_size);
-    VTCM_LAYOUT_ALLOC(off_group_b, off_row_bufs,      row_vec_size * 2 * n_threads);
+    // The HMX queue consumes P[i-1] before overwriting that slot with S[i+1].
+    if (inplace) {
+        L->off_p_tiles[0] = L->off_s_tiles[0];
+        L->off_p_tiles[1] = L->off_s_tiles[1];
+    } else {
+        VTCM_LAYOUT_ALLOC(off_group_b, off_p_tiles[0],    s_tile_size);
+        VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_p_tiles[1], s_tile_size, pipeline);
+    }
+    VTCM_LAYOUT_ALLOC_OPTIONAL(off_group_b, off_row_bufs, row_vec_size * 2 * n_threads, !inplace);
 
     const size_t group_b_size = off_group_b - off_group_b_c;
 
-    // Group C: Q fetch DMA buffer
-    size_t off_group_c = off_group_b_c;
+    // A cached head must survive the next Q DMA, so only S/P can be reused.
+    size_t off_group_c = cache_rows ? L->off_s_tiles[0] : off_group_b_c;
     VTCM_LAYOUT_ALLOC(off_group_c, off_q_dma,         q_dma_size);
 
     const size_t group_c_size = off_group_c - off_group_b_c;
@@ -233,9 +236,10 @@ static inline void hmx_fa_vtcm_layout_build(struct hmx_fa_vtcm_layout * L,
 }
 
 // Exact VTCM usage for a given (gqa_factor, DK, DV, Br, Bc) configuration.
-static inline size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_threads, bool pipeline, bool is_q_fp32) {
+static inline size_t hmx_fa_compute_vtcm_usage(size_t gqa_factor, size_t DK, size_t DV, size_t Br, size_t Bc, size_t n_threads,
+                                               bool pipeline, bool is_q_fp32, bool inplace, size_t cache_rows) {
     struct hmx_fa_vtcm_layout L;
-    hmx_fa_vtcm_layout_build(&L, gqa_factor, DK, DV, Br, Bc, n_threads, pipeline, is_q_fp32);
+    hmx_fa_vtcm_layout_build(&L, gqa_factor, DK, DV, Br, Bc, n_threads, pipeline, is_q_fp32, inplace, cache_rows);
     return L.total_bytes;
 }
 
@@ -263,79 +267,79 @@ static inline size_t hvx_fa_compute_vtcm_usage(size_t DK, size_t DV, bool is_q_f
 
 #define FA_MIN_KV_BLOCKS 3
 
-// Cost-based (Br, Bc) search for flash attention with pipeline constraint.
-static inline int hmx_fa_find_chunk_size(size_t * Br_out,
-                                  size_t * Bc_out,
-                                  size_t   gqa_factor,
-                                  size_t   DK,
-                                  size_t   DV,
-                                  size_t   qo_len,
-                                  size_t   kv_len,
-                                  size_t   vtcm_budget,
-                                  size_t   n_threads,
-                                  bool     is_q_fp32) {
-    const size_t T       = HMX_FP16_TILE_N_ROWS;  // 32
-    const size_t br_unit = hmx_ceil_div(T, gqa_factor);
-    const size_t bc_unit = HMX_FP16_TILE_N_COLS * 2;  // 64
-    const bool   can_pipeline = (kv_len >= FA_MIN_KV_BLOCKS * bc_unit && n_threads >= 2);
+// Use four HMX column tiles per in-place softmax iteration. A row group
+// covers 64 queries per HVX worker, including the heads expanded by GQA.
+static inline int hmx_fa_find_chunk_size(struct htp_fa_kernel_params * p, size_t DK, size_t DV,
+                                         size_t qo_len, size_t kv_len, size_t vtcm_budget, size_t n_threads) {
+    const bool inplace = p->u.hmx.inplace_softmax;
+    const size_t G = p->G;
+    const size_t bc_unit = HMX_FP16_TILE_N_COLS * (inplace ? HMX_FA_SOFTMAX_TILES : 2);
+    const size_t kv_groups = inplace ? hmx_ceil_div(kv_len, bc_unit) : hex_smax(1, kv_len / bc_unit);
+    const bool pipeline = n_threads >= 2 && kv_groups >= FA_MIN_KV_BLOCKS;
+    const size_t row_groups = hmx_ceil_div(qo_len * G, 64);
+    // Even a single K/V block can use multiple HVX workers across its rows.
+    const size_t workers = pipeline ? n_threads : (inplace && row_groups > 1 ? hex_smin(n_threads, row_groups) : 1);
+    const size_t br_unit = inplace ? hex_smax(1, 64 / G) : hmx_ceil_div(HMX_FP16_TILE_N_ROWS, G);
+    const size_t Br_max = inplace ? hex_align_up(qo_len, br_unit) : hex_smax(br_unit, hex_align_down(qo_len, br_unit));
+    const size_t Bc_max = bc_unit * (pipeline ? kv_groups / FA_MIN_KV_BLOCKS : kv_groups);
 
-    // Br_max: largest Br aligned to br_unit that does not exceed qo_len.
-    const size_t Br_max = qo_len >= br_unit ? hex_align_down(qo_len, br_unit) : br_unit;
-
-    // Pipeline constraint: cap Bc so n_kv_blocks >= FA_MIN_KV_BLOCKS.
-    // Only relax when kv_len is too short to form enough blocks.
-    const size_t Bc_limit     = can_pipeline ? hex_align_down(kv_len / FA_MIN_KV_BLOCKS, bc_unit) :
-                                               (kv_len >= bc_unit ? hex_align_down(kv_len, bc_unit) : bc_unit);
-    // Cost coefficients calibrated from profiling
-    const size_t c_q_fixed    = 800;   // per-Q-block: q_load + epilogue o_update + o_norm + o_store
-    const size_t c_iter_base  = 200;   // per-KV-iter base (HMX dot/update + DMA)
-    const size_t c_softmax    = 600;   // per 64-row vector chunk on HVX
-
+    p->n_threads = workers;
+    p->u.hmx.pipeline = pipeline;
     size_t best_cost = SIZE_MAX, best_mn = 0;
-    size_t best_Br = 0, best_Bc = 0;
-
-    for (size_t Br = Br_max; Br >= br_unit; Br -= br_unit) {
-        // Try all Bc candidates from Bc_limit down to bc_unit
-        for (size_t Bc = Bc_limit; Bc >= bc_unit; Bc -= bc_unit) {
-            size_t vtcm_needed = hmx_fa_compute_vtcm_usage(gqa_factor, DK, DV, Br, Bc, n_threads, can_pipeline, is_q_fp32);
-            if (vtcm_needed <= vtcm_budget) {
-                // This Bc fits for this Br!
-                const size_t q_blocks       = (qo_len + Br - 1) / Br;
-                const size_t kv_blocks      = (kv_len + Bc - 1) / Bc;
-                const size_t actual_threads = (kv_blocks >= 3 && n_threads >= 2) ? n_threads : 1;
-                const size_t n_rows_g       = Br * gqa_factor;
-                const size_t n_row_vec_cnt  = (n_rows_g + 63) / 64;
-                const size_t n_use          = n_row_vec_cnt < actual_threads ? n_row_vec_cnt : actual_threads;
-                const size_t vecs_per_t     = n_use > 0 ? (n_row_vec_cnt + n_use - 1) / n_use : 1;
-
-                const size_t c_iter_actual  = c_iter_base + c_softmax * vecs_per_t;
-                const size_t cost           = q_blocks * (c_q_fixed + kv_blocks * c_iter_actual);
-                const size_t mn             = Br * Bc;
-
-                if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
-                    best_cost = cost;
-                    best_mn   = mn;
-                    best_Br   = Br;
-                    best_Bc   = Bc;
+    for (size_t r = br_unit; r <= Br_max; r += br_unit) {
+        const size_t Br = inplace ? hex_smin(r, qo_len) : r;
+        const size_t q_blocks = hmx_ceil_div(qo_len, Br);
+        const size_t vecs_per_t = hmx_ceil_div(Br * G, 64 * workers);
+        const size_t last_rows = (qo_len - Br * (q_blocks - 1)) * G;
+        const size_t waves = (q_blocks - 1) * vecs_per_t + hmx_ceil_div(last_rows, 64 * workers);
+        for (size_t Bc = bc_unit; Bc <= Bc_max; Bc += bc_unit) {
+            // The streaming layout grows monotonically with either block size.
+            size_t bytes = hmx_fa_compute_vtcm_usage(G, DK, DV, Br, Bc, workers, pipeline, p->is_q_fp32, inplace, 0);
+            if (bytes > vtcm_budget) {
+                if (Bc == bc_unit) {
+                    return best_mn ? 0 : -1;
                 }
-                // Since we iterate Bc from largest to smallest, this is the largest Bc that fits
-                // for this Br. We can break to the next Br.
                 break;
             }
-        }
 
-        if (Br == br_unit) {
-            break;
+            const size_t kv_blocks = hmx_ceil_div(kv_len, Bc);
+            size_t cached = 0;
+            size_t cost;
+            if (inplace) {
+                if (pipeline && q_blocks > 1) {
+                    const size_t padded = kv_blocks * Bc;
+                    const size_t full = hmx_fa_compute_vtcm_usage(G, DK, DV, Br, Bc, workers, pipeline,
+                                                                 p->is_q_fp32, inplace, padded);
+                    if (full <= vtcm_budget) {
+                        cached = padded;
+                        bytes = full;
+                    }
+                }
+                // Charge Q/O and block launches, softmax work on the busiest
+                // worker (including the pipeline ends), and K/V packing passes.
+                const size_t passes = cached ? 1 : q_blocks;
+                cost = q_blocks * (2 + kv_blocks) + waves * (kv_groups + kv_blocks + 2 * (Bc / bc_unit))
+                     + 2 * passes * kv_groups;
+            } else {
+                // Original cost model for the row-buffer softmax.
+                cost = q_blocks * (800 + kv_blocks * (200 + 600 * vecs_per_t));
+            }
+
+            const size_t mn = Br * Bc;
+            if (cost < best_cost || (cost == best_cost && mn > best_mn)) {
+                best_cost = cost;
+                best_mn = mn;
+                p->Br = Br;
+                p->Bc = Bc;
+                p->n_kv_blocks = kv_blocks;
+                p->u.hmx.g_br = hex_align_up(G * Br, HMX_FP16_TILE_N_ROWS);
+                p->u.hmx.kv_cache_rows = cached;
+                p->vtcm_size = bytes;
+            }
         }
     }
 
-    if (best_Br == 0 || best_Bc == 0) {
-        return -1;
-    }
-
-    *Br_out = best_Br;
-    *Bc_out = best_Bc;
-    return 0;
+    return best_mn ? 0 : -1;
 }
 
 #ifdef __cplusplus
