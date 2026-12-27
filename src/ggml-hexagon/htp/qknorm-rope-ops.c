@@ -25,9 +25,9 @@ struct qknorm_rope_context {
 };
 
 static inline void qknorm_rope_pack_theta(float * restrict packed, const float * restrict src, uint32_t head_dim) {
-    for (uint32_t i = 0; i < head_dim / 2; ++i) {
-        packed[2 * i + 0] = src[4 * i + 0];
-        packed[2 * i + 1] = src[4 * i + 2];
+    for (uint32_t i = 0; i < head_dim; i += 32) {
+        HVX_VectorPair pair = Q6_W_vdeal_VVR(hvx_vmemu(src + 2 * i + 32), hvx_vmemu(src + 2 * i), -4);
+        hvx_vmem(packed + i) = Q6_V_lo_W(pair);
     }
 }
 
@@ -68,6 +68,10 @@ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, token_first);
     for (uint32_t token = token_first; token < token_last; ++token) {
+        if (token + 4 < token_last && c->src_head_stride == c->head_dim) {
+            hex_l2fetch(c->src + (size_t) (token + 4) * c->src_token_stride, c->head_dim * sizeof(float),
+                        c->head_dim * sizeof(float), c->n_heads);
+        }
         qknorm_rope_pack_theta(theta_packed, c->theta + (size_t) token * 2 * c->head_dim, c->head_dim);
         for (uint32_t batch = 0; batch < c->n_batches; ++batch) {
             for (uint32_t head = 0; head < c->n_heads; ++head) {
