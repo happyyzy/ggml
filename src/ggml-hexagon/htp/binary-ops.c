@@ -779,8 +779,6 @@ static int execute_op_binary(struct htp_ops_context * octx) {
         return HTP_STATUS_OK;
     }
 
-    const uint32_t n_threads = octx->n_threads;
-
     size_t src0_row_size_aligned = hex_round_up(src0_row_size, VLEN);
     size_t src1_row_size_aligned = hex_round_up(src1_row_size, VLEN);
     size_t dst_row_size_aligned  = hex_round_up(dst_row_size,  VLEN);
@@ -800,50 +798,27 @@ static int execute_op_binary(struct htp_ops_context * octx) {
 
     bool is_row_bcast = is_same_shape && single_row;
     bool is_complex   = !is_add_id && !is_scalar && !is_same_shape && (src1->ne[0] == src0->ne[0]);
-    bool is_repeat    = !is_add_id && !is_scalar && !is_same_shape && (src1->ne[0] != src0->ne[0]);
 
-    size_t spad_row_total;
-    if (is_same_shape) {
-        spad_row_total = 2 * (src0_row_size_aligned + src1_row_size_aligned + dst_row_size_aligned);
-    } else {
-        spad_row_total = 2 * (src0_row_size_aligned + dst_row_size_aligned);
-    }
-
-    size_t rows_per_buffer = octx->ctx->vtcm_size / (n_threads * spad_row_total);
-
-    // Adjust for static src1 in row_bcast case
-    if (is_row_bcast) {
-        size_t needed_static = src1_row_size_aligned;
-        if (octx->ctx->vtcm_size < needed_static) return HTP_STATUS_VTCM_TOO_SMALL;
-        size_t avail = octx->ctx->vtcm_size - needed_static;
-        rows_per_buffer = avail / (n_threads * spad_row_total);
-    }
-
-    if (rows_per_buffer < 1) {
+    // Share one broadcast row across workers. Each worker needs two buffers per streamed row.
+    const size_t shared    = is_row_bcast ? src1_row_size_aligned : 0;
+    const size_t streamed  = is_same_shape && !is_row_bcast ? src1_row_size_aligned : 0;
+    const size_t row_bytes = 2 * (src0_row_size_aligned + streamed + dst_row_size_aligned);
+    if (shared + row_bytes > octx->ctx->vtcm_size) {
         FARF(ERROR, "binary: VTCM too small\n");
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
+    const size_t capacity        = (octx->ctx->vtcm_size - shared) / row_bytes;
+    const uint32_t n_threads     = MIN(MIN(nrows, octx->n_threads), capacity);
+    const size_t rows_per_buffer = capacity / n_threads;
 
     octx->src0_spad.size_per_thread = rows_per_buffer * 2 * src0_row_size_aligned;
     octx->dst_spad.size_per_thread  = rows_per_buffer * 2 * dst_row_size_aligned;
 
-    if (is_add_id || is_scalar || is_complex || is_repeat || is_row_bcast) {
-        octx->src1_spad.size_per_thread = 0;
-    } else {
-        octx->src1_spad.size_per_thread = rows_per_buffer * 2 * src1_row_size_aligned;
-    }
+    octx->src1_spad.size_per_thread = rows_per_buffer * 2 * streamed;
 
     octx->dst_spad.size  = n_threads * octx->dst_spad.size_per_thread;
     octx->src0_spad.size = n_threads * octx->src0_spad.size_per_thread;
-    if (is_row_bcast) {
-        octx->src1_spad.size = src1_row_size_aligned;
-    } else {
-        octx->src1_spad.size = n_threads * octx->src1_spad.size_per_thread;
-    }
-
-    if (octx->ctx->vtcm_size < (octx->src0_spad.size + octx->src1_spad.size + octx->dst_spad.size)) {
-        return HTP_STATUS_VTCM_TOO_SMALL;
-    }
+    octx->src1_spad.size = shared + n_threads * octx->src1_spad.size_per_thread;
 
     octx->src0_spad.data = octx->ctx->vtcm_base;                        octx->src0_spad.src = NULL;
     octx->src1_spad.data = octx->src0_spad.data + octx->src0_spad.size; octx->src1_spad.src = NULL;
@@ -860,7 +835,7 @@ static int execute_op_binary(struct htp_ops_context * octx) {
 
     struct htp_binary_context bctx;
     bctx.octx                  = octx;
-    bctx.nrows_per_thread      = fastdiv(nrows + n_threads - 1, &octx->n_threads_div);
+    bctx.nrows_per_thread      = (nrows + n_threads - 1) / n_threads;
     bctx.total_rows            = nrows;
     bctx.row_start             = row_start;
     bctx.block_max             = rows_per_buffer;
