@@ -88,7 +88,8 @@ static inline void store_scaled(float *dst, HVX_Vector value, HVX_Vector scale,
                                 HVX_Vector row_scale, HVX_Vector correction) {
     value = Q6_Vw_vadd_VwVw(value, correction);
     scale = hvx_vec_mul_f32_f32(scale, row_scale);
-    *(HVX_Vector *)dst = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+    HVX_Vector result = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+    asm volatile("vmem(%0+#0):nt = %1" :: "r"(dst), "v"(result) : "memory");
 }
 
 static void write_panel(unsigned int nth, unsigned int ith, void *arg) {
