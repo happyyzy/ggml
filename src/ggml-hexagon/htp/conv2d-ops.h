@@ -11,11 +11,13 @@ extern "C" {
 #define HTP_CONV2D_TILE_BYTES 2048u
 
 enum htp_conv2d_flags {
-    HTP_CONV2D_BIAS     = 1u << 0,
-    HTP_CONV2D_RESIDUAL = 1u << 1,
-    HTP_CONV2D_UPSCALE2 = 1u << 2,
-    HTP_CONV2D_CAUSAL3D = 1u << 3,
+    HTP_CONV2D_BIAS            = 1u << 0,
+    HTP_CONV2D_RESIDUAL        = 1u << 1,
+    HTP_CONV2D_UPSCALE2        = 1u << 2,
+    HTP_CONV2D_CAUSAL3D        = 1u << 3,
     HTP_CONV2D_DUP_UP_RESIDUAL = 1u << 4,
+    HTP_CONV2D_HISTORY         = 1u << 5,
+    HTP_CONV2D_TRANSFORM       = 1u << 6,
 };
 
 struct htp_conv2d_kernel_params {
@@ -42,7 +44,13 @@ struct htp_conv2d_kernel_params {
     uint32_t ic_padded;
     uint32_t oc;
     uint32_t residual_factor_t;
+    uint32_t taps;
+    uint32_t stride;
 };
+
+struct htp_ops_context;
+int wino_conv(struct htp_ops_context *, const struct htp_conv2d_kernel_params *);
+int op_upscale_frames(struct htp_ops_context *, const struct htp_conv2d_kernel_params *);
 
 #if defined(__cplusplus)
 static_assert(sizeof(struct htp_conv2d_kernel_params) <= 128,
@@ -66,10 +74,14 @@ static inline uint32_t htp_conv2d_layout_build(
         uint32_t tile_w,
         uint32_t tile_h,
         uint32_t n_threads,
-        uint32_t input_element_size) {
-    const uint32_t k = kh * kw * ic;
-    const uint32_t halo_w = tile_w + kw - 1u;
-    const uint32_t halo_h = tile_h + kh - 1u;
+        uint32_t input_element_size,
+        uint32_t taps,
+        uint32_t stride) {
+    p->taps = taps;
+    p->stride = stride;
+    const uint32_t k = taps * kh * kw * ic;
+    const uint32_t halo_w = (tile_w - 1) * stride + kw;
+    const uint32_t halo_h = (tile_h - 1) * stride + kh;
     uint32_t off = 0;
 
     p->tile_w = tile_w;
@@ -120,7 +132,7 @@ static inline uint32_t htp_conv2d_layout_build(
     off = htp_conv2d_align_up(off + x_slot_bytes, HTP_CONV2D_TILE_BYTES);
 
     const uint32_t a_slot_bytes = HTP_CONV2D_TILE_W * (tile_w / HTP_CONV2D_TILE_W) *
-                                  halo_h * (kw * ic) * sizeof(uint16_t);
+                                  taps * halo_h * (kw * ic) * sizeof(uint16_t);
     const uint32_t activation_slots = split_n ? 1u : 2u;
     for (uint32_t i = 0; i < activation_slots; ++i) {
         p->off_a[i] = off;

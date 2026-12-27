@@ -72,6 +72,7 @@ static void sum_rows_thread_f32(unsigned int nth, unsigned int ith, void *data) 
     const size_t   dst_stride = smctx->dst_stride;
     const uint32_t ne00       = smctx->ne00;
     const bool     opt_path   = smctx->opt_path;
+    const float factor = smctx->octx->op == HTP_OP_MEAN ? 1.f / ne00 : 1.f;
 
     const float * restrict src_th = (const float *) (smctx->src_data + (start_row * src_stride));
     float       * restrict dst_th = (float *)       (smctx->dst_data + (start_row * dst_stride));
@@ -90,9 +91,9 @@ static void sum_rows_thread_f32(unsigned int nth, unsigned int ith, void *data) 
         }
 
         if (opt_path) {
-            dst_th[ir] = hvx_reduce_sum_f32_a((const uint8_t *) src_local, ne00);
+            dst_th[ir] = factor * hvx_reduce_sum_f32_a((const uint8_t *) src_local, ne00);
         } else {
-            dst_th[ir] = hvx_reduce_sum_f32((const uint8_t *) src_local, ne00);
+            dst_th[ir] = factor * hvx_reduce_sum_f32((const uint8_t *) src_local, ne00);
         }
     }
 

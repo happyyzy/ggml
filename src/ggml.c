@@ -989,6 +989,7 @@ struct ggml_context {
 
     struct ggml_object * objects_begin;
     struct ggml_object * objects_end;
+    struct ggml_tensor * conv3d_work;
 };
 
 //
@@ -1668,6 +1669,7 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.n_objects          =*/ 0,
         /*.objects_begin      =*/ NULL,
         /*.objects_end        =*/ NULL,
+        /*.conv3d_work        =*/ NULL,
     };
 
     GGML_ASSERT(ctx->mem_buffer != NULL);
@@ -1684,6 +1686,7 @@ void ggml_reset(struct ggml_context * ctx) {
         return;
     }
 
+    ctx->conv3d_work   = NULL;
     ctx->n_objects     = 0;
     ctx->objects_begin = NULL;
     ctx->objects_end   = NULL;
@@ -3352,11 +3355,21 @@ struct ggml_tensor * ggml_rms_norm_mul_silu(
         struct ggml_tensor  * weight,
         int                   norm_dim,
         float                 eps) {
+    return ggml_rms_norm_mul_silu_ext(ctx, a, weight, norm_dim, eps, a->type);
+}
+
+struct ggml_tensor * ggml_rms_norm_mul_silu_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * weight,
+        int                   norm_dim,
+        float                 eps,
+        enum ggml_type        result_type) {
     GGML_ASSERT(norm_dim >= 0 && norm_dim < GGML_MAX_DIMS);
     GGML_ASSERT(weight->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_nelements(weight) == a->ne[norm_dim]);
 
-    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, result_type, 4, a->ne);
     ggml_set_op_params_i32(result, 0, norm_dim);
     ggml_set_op_params_f32(result, 1, eps);
     result->op     = GGML_OP_RMS_NORM_MUL_SILU;
@@ -5271,6 +5284,19 @@ struct ggml_tensor * ggml_conv_2d_direct_upscale(
     return result;
 }
 
+// A single workspace is live across video convolution nodes. Only resize
+// the descriptor while constructing an unallocated graph.
+static struct ggml_tensor * ggml_video_conv_workspace(struct ggml_context * ctx, int64_t elements) {
+    struct ggml_tensor * work = ctx->conv3d_work;
+    if (!work || work->data || work->buffer) {
+        ctx->conv3d_work = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, elements);
+    } else if (work->ne[0] < elements) {
+        work->ne[0] = elements;
+        work->nb[1] = work->nb[2] = work->nb[3] = elements * sizeof(ggml_fp16_t);
+    }
+    return ctx->conv3d_work;
+}
+
 struct ggml_tensor * ggml_conv_2d_direct_upscale_add(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
@@ -5286,6 +5312,13 @@ struct ggml_tensor * ggml_conv_2d_direct_upscale_add(
     struct ggml_tensor * result = ggml_conv_2d_direct_upscale(
         ctx, a, b, bias, upscale_factor, s0, s1, p0, p1, d0, d1);
     result->src[3] = residual;
+    if (ctx->no_alloc && b->ne[3] > 1 && a->ne[0] == 3 && a->ne[1] == 3 && a->ne[2] % 32 == 0 &&
+        a->ne[3] % 32 == 0 && b->nb[3] == b->nb[1] * b->ne[1] && b->nb[2] == b->nb[3] * b->ne[3]) {
+        // Keep time planes adjacent within a channel on both sides.
+        result->nb[3] = result->nb[2];
+        result->nb[2] *= result->ne[3];
+        result->src[4] = ggml_video_conv_workspace(ctx, 16 * a->ne[2] * a->ne[3]);
+    }
     ggml_set_op_params_i32(result, 7, residual_factor_t);
     return result;
 }
@@ -5352,7 +5385,28 @@ struct ggml_tensor * ggml_conv_3d_causal(
         int                   p1,
         int                   d0,
         int                   d1) {
-    GGML_ASSERT(b->ne[2] == 1);
+    return ggml_conv_3d_causal_ext(ctx, a, b, bias, channels, s0, s1, p0, p1, d0, d1, NULL, 1, a->ne[2] - 1, b->type);
+}
+
+struct ggml_tensor * ggml_conv_3d_causal_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * bias,
+        int                   channels,
+        int                   s0,
+        int                   s1,
+        int                   p0,
+        int                   p1,
+        int                   d0,
+        int                   d1,
+        struct ggml_tensor  * history,
+        int                   stride_t,
+        int                   pad_t,
+        enum ggml_type        result_type) {
+    GGML_ASSERT(stride_t > 0 && b->ne[2] + pad_t >= a->ne[2]);
+    GGML_ASSERT(!history || (history->ne[0] == b->ne[0] && history->ne[1] == b->ne[1] &&
+                             history->ne[2] <= pad_t && history->ne[3] == channels));
     GGML_ASSERT(b->ne[3] == channels);
     GGML_ASSERT(a->ne[3] % channels == 0);
 
@@ -5362,10 +5416,10 @@ struct ggml_tensor * ggml_conv_3d_causal(
     const int64_t ne[4] = {
         ggml_calc_conv_output_size(b->ne[0], a->ne[0], s0, p0, d0),
         ggml_calc_conv_output_size(b->ne[1], a->ne[1], s1, p1, d1),
-        1,
+        (b->ne[2] + pad_t - a->ne[2]) / stride_t + 1,
         oc,
     };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, b->type, 4, ne);
+    struct ggml_tensor * result = ggml_new_tensor(ctx, result_type, 4, ne);
     ggml_set_op_params_i32(result, 0, s0);
     ggml_set_op_params_i32(result, 1, s1);
     ggml_set_op_params_i32(result, 2, p0);
@@ -5373,6 +5427,20 @@ struct ggml_tensor * ggml_conv_3d_causal(
     ggml_set_op_params_i32(result, 4, d0);
     ggml_set_op_params_i32(result, 5, d1);
     ggml_set_op_params_i32(result, 6, channels);
+    ggml_set_op_params_i32(result, 7, stride_t);
+    ggml_set_op_params_i32(result, 8, pad_t);
+    result->src[3] = history;
+    if (ctx->no_alloc && result_type == GGML_TYPE_F32 && history && history->ne[2] > 0 &&
+        a->ne[0] == 3 && a->ne[1] == 3 && a->ne[2] == 3 && (ne[2] == 2 || ne[2] == 4) &&
+        channels % 32 == 0 && oc % 32 == 0 &&
+        channels >= 128 && channels <= 1024 && oc >= 128 && oc <= 1024 && b->ne[0] <= 1024 &&
+        s0 == 1 && s1 == 1 && stride_t == 1 && pad_t == 2) {
+        // Each transform component has a 3*IC by OC filter bank. Limit
+        // the transformed input/output strip to one half of the 8 MiB VTCM.
+        const int64_t rank = (ne[2] + 2) * 6;
+        const int64_t strip = GGML_PAD(ne[0], 32) * ((ne[1] + 3) / 4) * (3 * channels + oc);
+        result->src[4] = ggml_video_conv_workspace(ctx, rank * (3 * channels * oc + MIN(strip, 2 << 20)));
+    }
     result->op     = GGML_OP_CONV_3D_CAUSAL;
     result->src[0] = a;
     result->src[1] = b;

@@ -240,6 +240,23 @@ int op_concat(struct htp_ops_context * octx) {
     bool is_2d = dst->ne[2] == 1 && dst->ne[3] == 1;
 
     const uint32_t type_size = (dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4 : 2;
+    if (dim == 2 && octx->ctx->mdev.count <= 1 &&
+        htp_tensor_is_contiguous(src0, type_size) && htp_tensor_is_contiguous(src1, type_size) &&
+        htp_tensor_is_contiguous(dst, type_size) &&
+        dst->nb[3] < (1u << 24) && dst->ne[3] <= 65535) {
+        if (!(octx->flags & HTP_OPFLAGS_SKIP_COMPUTE)) {
+            dma_queue * dma = octx->ctx->dma[0];
+            uint8_t * out = (uint8_t *) dst->data;
+            for (int i = 0; i < 2; ++i) {
+                const struct htp_tensor * x = octx->src[i];
+                dma_queue_push(dma, dma_make_ptr(out, (const void *) x->data),
+                               dst->nb[3], x->nb[3], x->nb[3], dst->ne[3]);
+                out += x->nb[3];
+            }
+            dma_queue_flush(dma);
+        }
+        return HTP_STATUS_OK;
+    }
     bool is_src1_transposed  = (src1->nb[0] > src1->nb[1]);
     bool is_src0_transposed  = (src0->nb[0] > src0->nb[1]);
 

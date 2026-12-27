@@ -1426,17 +1426,19 @@ static bool ggml_hexagon_is_conv2d_hmx_weight(const ggml_tensor * tensor) {
 
 static void repack_conv2d_f16_hmx_data(
         void * dst_data, const void * data,
-        uint32_t kw, uint32_t kh, uint32_t ic, uint32_t oc) {
+        uint32_t kw, uint32_t kh, uint32_t ic, uint32_t oc, uint32_t kd = 1) {
     const uint32_t ic_padded = hex_round_up(ic, 32);
     const uint32_t ic_blocks = ic_padded / 32;
     const uint32_t k_tiles = kh * kw * ic_blocks;
     const uint32_t oc_padded = hex_round_up(oc, 32);
     const ggml_fp16_t * src = (const ggml_fp16_t *) data;
     ggml_fp16_t * dst = (ggml_fp16_t *) dst_data;
-    memset(dst, 0, (size_t) kh * kw * ic_padded * oc_padded * sizeof(*dst));
+    memset(dst, 0, (size_t) kd * kh * kw * ic_padded * oc_padded * sizeof(*dst));
 
-    for (uint32_t o = 0; o < oc; ++o) {
-        const uint32_t nt = o / 32;
+    for (uint32_t i = 0; i < kd * oc; ++i) {
+        const uint32_t o = i % oc;
+        const uint32_t t = i / oc;
+        const uint32_t nt = (t * hex_round_up(oc, 32) + o) / 32;
         const uint32_t nr = o % 32;
         for (uint32_t y = 0; y < kh; ++y) {
             for (uint32_t x = 0; x < kw; ++x) {
@@ -1445,7 +1447,7 @@ static void repack_conv2d_f16_hmx_data(
                     const uint32_t kr = c % 32;
                     const size_t tile = ((size_t) nt * k_tiles + kt) * HTP_CONV2D_TILE_BYTES / sizeof(*dst);
                     const size_t tiled_index = tile + (nr / 2) * 64 + kr * 2 + (nr & 1);
-                    const size_t source_index = x + (size_t) kw * (y + (size_t) kh * (c + (size_t) ic * o));
+                    const size_t source_index = x + (size_t) kw * (y + (size_t) kh * (t + kd * (c + (size_t) ic * o)));
                     dst[tiled_index] = src[source_index];
                 }
             }
@@ -1463,14 +1465,16 @@ static void repack_conv2d_f16_hmx(ggml_tensor * tensor, const void * data, size_
 
 static void unpack_conv2d_f16_hmx_data(
         void * data, const void * src_data,
-        uint32_t kw, uint32_t kh, uint32_t ic, uint32_t oc) {
+        uint32_t kw, uint32_t kh, uint32_t ic, uint32_t oc, uint32_t kd = 1) {
     const uint32_t ic_blocks = hex_round_up(ic, 32) / 32;
     const uint32_t k_tiles = kh * kw * ic_blocks;
     const ggml_fp16_t * src = (const ggml_fp16_t *) src_data;
     ggml_fp16_t * dst = (ggml_fp16_t *) data;
 
-    for (uint32_t o = 0; o < oc; ++o) {
-        const uint32_t nt = o / 32;
+    for (uint32_t i = 0; i < kd * oc; ++i) {
+        const uint32_t o = i % oc;
+        const uint32_t t = i / oc;
+        const uint32_t nt = (t * hex_round_up(oc, 32) + o) / 32;
         const uint32_t nr = o % 32;
         for (uint32_t y = 0; y < kh; ++y) {
             for (uint32_t x = 0; x < kw; ++x) {
@@ -1479,7 +1483,7 @@ static void unpack_conv2d_f16_hmx_data(
                     const uint32_t kr = c % 32;
                     const size_t tile = ((size_t) nt * k_tiles + kt) * HTP_CONV2D_TILE_BYTES / sizeof(*src);
                     const size_t tiled_index = tile + (nr / 2) * 64 + kr * 2 + (nr & 1);
-                    const size_t dest_index = x + (size_t) kw * (y + (size_t) kh * (c + (size_t) ic * o));
+                    const size_t dest_index = x + (size_t) kw * (y + (size_t) kh * (t + kd * (c + (size_t) ic * o)));
                     dst[dest_index] = src[tiled_index];
                 }
             }
@@ -1656,12 +1660,12 @@ static void ggml_backend_hexagon_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         (extra->flags & GGML_HEXAGON_TENSOR_CONV2D)) {
-        GGML_ASSERT(tensor->type == GGML_TYPE_F16 && tensor->ne[2] == 1 &&
+        GGML_ASSERT(tensor->type == GGML_TYPE_F16 &&
                     tensor->ne[3] == (int64_t) extra->conv_ic * extra->conv_oc);
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         repack_conv2d_f16_hmx_data(tensor->data, data,
             (uint32_t) tensor->ne[0], (uint32_t) tensor->ne[1],
-            extra->conv_ic, extra->conv_oc);
+            extra->conv_ic, extra->conv_oc, (uint32_t) tensor->ne[2]);
         return;
     }
 
@@ -1717,12 +1721,12 @@ static void ggml_backend_hexagon_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     if (ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         (extra->flags & GGML_HEXAGON_TENSOR_CONV2D)) {
-        GGML_ASSERT(tensor->type == GGML_TYPE_F16 && tensor->ne[2] == 1 &&
+        GGML_ASSERT(tensor->type == GGML_TYPE_F16 &&
                     tensor->ne[3] == (int64_t) extra->conv_ic * extra->conv_oc);
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         unpack_conv2d_f16_hmx_data(data, tensor->data,
             (uint32_t) tensor->ne[0], (uint32_t) tensor->ne[1],
-            extra->conv_ic, extra->conv_oc);
+            extra->conv_ic, extra->conv_oc, (uint32_t) tensor->ne[2]);
         return;
     }
 
@@ -2029,7 +2033,7 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
         }
     }
     if (conv_ic != 0 && conv_oc != 0) {
-        return (size_t) t->ne[0] * t->ne[1] * hex_round_up(conv_ic, 32) *
+        return (size_t) t->ne[0] * t->ne[1] * t->ne[2] * hex_round_up(conv_ic, 32) *
                hex_round_up(conv_oc, 32) * sizeof(ggml_fp16_t);
     }
     if (ggml_hexagon_is_conv2d_hmx_weight(t)) {
@@ -2253,7 +2257,7 @@ struct ggml_hexagon_opbatch {
         const bool is_conv2d = (extra->flags & GGML_HEXAGON_TENSOR_CONV2D) != 0;
         const bool is_repack = (extra->flags & GGML_HEXAGON_TENSOR_REPACK) != 0;
         if (is_conv2d) {
-            h.size  = (size_t) t->ne[0] * t->ne[1] * hex_round_up(extra->conv_ic, 32) *
+            h.size  = (size_t) t->ne[0] * t->ne[1] * t->ne[2] * hex_round_up(extra->conv_ic, 32) *
                       hex_round_up(extra->conv_oc, 32) * sizeof(ggml_fp16_t);
             h.ne[0] = t->ne[0]; h.ne[1] = t->ne[1]; h.ne[2] = t->ne[2]; h.ne[3] = t->ne[3];
             h.nb[0] = t->nb[0]; h.nb[1] = t->nb[1]; h.nb[2] = t->nb[2]; h.nb[3] = t->nb[3];
@@ -5785,12 +5789,15 @@ static bool ggml_hexagon_precompute_conv2d_params(
     const uint32_t padded_ow =
         (ow + HTP_CONV2D_TILE_W - 1u) & ~(HTP_CONV2D_TILE_W - 1u);
 
+    const bool history = causal3d && op->src[3];
+    const uint32_t taps = (causal3d && !history && op->src[1]->ne[2] == 1) ? 1 : kd;
+    const uint32_t stride = ggml_get_op_params_i32(op, 0);
     auto build_layout = [&](struct htp_conv2d_kernel_params * result,
                             uint32_t n_tiles_per_block,
                             uint32_t tile_w, uint32_t tile_h) {
         htp_conv2d_layout_build(result, kh, kw, ic_padded, oc,
                                 n_tiles_per_block, tile_w, tile_h,
-                                sess->n_threads, input_element_size);
+                                sess->n_threads, input_element_size, taps, stride);
         result->kd = kd;
         result->ic = ic;
         result->ic_padded = ic_padded;
@@ -5870,6 +5877,12 @@ static bool ggml_hexagon_precompute_conv2d_params(
         }
     }
     if (found) {
+        if (op->src[4]) {
+            kparams->flags |= HTP_CONV2D_TRANSFORM;
+        }
+        if (history) {
+            kparams->flags |= HTP_CONV2D_HISTORY;
+        }
         if (op->op == GGML_OP_CONV_2D_UPSCALE) {
             kparams->flags |= HTP_CONV2D_UPSCALE2;
             if (op->src[3] != nullptr) {
@@ -5899,8 +5912,9 @@ static bool ggml_hexagon_supported_conv2d(const struct ggml_hexagon_session * se
         (src->type == GGML_TYPE_F16 && op->type != GGML_TYPE_F16)) {
         return false;
     }
-    if (!ggml_is_contiguous(weight) || !ggml_is_contiguous(src) || !ggml_is_contiguous(op) ||
-        src->ne[3] != 1 || op->ne[3] != 1) {
+    const bool video = op->op == GGML_OP_CONV_2D_UPSCALE && op->src[4];
+    if (!ggml_is_contiguous(weight) || (!video && (!ggml_is_contiguous(src) || !ggml_is_contiguous(op))) ||
+        src->ne[3] != op->ne[3]) {
         return false;
     }
     if ((op->op == GGML_OP_CONV_2D_BIAS && !bias) ||
@@ -5923,22 +5937,23 @@ static bool ggml_hexagon_supported_conv2d(const struct ggml_hexagon_session * se
     const int64_t kh = weight->ne[1];
     const int64_t ic = weight->ne[2];
     const int64_t oc = weight->ne[3];
+    const bool down = s0 == 2 && s1 == 2 && kw == 3 && kh == 3 && !p0 && !p1 && upscale == 1 && src->type == GGML_TYPE_F32;
     if (!((kw == 1 && kh == 1) || (kw == 3 && kh == 3)) ||
-        s0 != 1 || s1 != 1 || d0 != 1 || d1 != 1 ||
+        (!down && (s0 != 1 || s1 != 1)) || d0 != 1 || d1 != 1 ||
         (upscale != 1 && upscale != 2) ||
-        p0 != (kw - 1) / 2 || p1 != (kh - 1) / 2 ||
+        (!down && (p0 != (kw - 1) / 2 || p1 != (kh - 1) / 2)) ||
         ic % 32 != 0 ||
         src->ne[2] != ic || op->ne[2] != oc ||
-        op->ne[0] != src->ne[0] * upscale ||
-        op->ne[1] != src->ne[1] * upscale) {
+        (!down && (op->ne[0] != src->ne[0] * upscale || op->ne[1] != src->ne[1] * upscale))) {
         return false;
     }
     if (residual &&
         (op->op != GGML_OP_CONV_2D_UPSCALE || upscale != 2 ||
-         src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+         (!video && (src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32)) ||
          residual->type != GGML_TYPE_F32 || !ggml_is_contiguous(residual) ||
          residual->ne[0] != src->ne[0] || residual->ne[1] != src->ne[1] ||
-         residual->ne[2] != 1 || residual->ne[3] % oc != 0 ||
+         (residual->ne[2] * residual_factor_t != src->ne[3] &&
+          !(src->ne[3] == 1 && residual->ne[2] == 1)) || residual->ne[3] % oc != 0 ||
          !((residual_factor_t == 2 &&
             (residual->ne[3] == oc || residual->ne[3] == 2 * oc)) ||
            (residual_factor_t == 1 && residual->ne[3] == 2 * oc)))) {
@@ -5962,7 +5977,6 @@ static bool ggml_hexagon_supported_conv3d_causal(
     if (sess->n_hmx == 0 || !weight || !src || weight->type != GGML_TYPE_F16 ||
         (src->type != GGML_TYPE_F32 && src->type != GGML_TYPE_F16) ||
         (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) ||
-        (src->type == GGML_TYPE_F16 && op->type != GGML_TYPE_F16) ||
         !ggml_is_contiguous(weight) || !ggml_is_contiguous(src) ||
         !ggml_is_contiguous(op)) {
         return false;
@@ -5985,9 +5999,10 @@ static bool ggml_hexagon_supported_conv3d_causal(
     if (!((kw == 1 && kh == 1) || (kw == 3 && kh == 3)) ||
         (kd != 1 && kd != 3) || s0 != 1 || s1 != 1 || d0 != 1 || d1 != 1 ||
         p0 != (kw - 1) / 2 || p1 != (kh - 1) / 2 || (ic & 1) != 0 ||
-        src->ne[2] != 1 || src->ne[3] != ic ||
+        src->ne[3] != ic ||
         op->ne[0] != src->ne[0] || op->ne[1] != src->ne[1] ||
-        op->ne[2] != 1 || op->ne[3] != oc ||
+        op->ne[3] != oc ||
+        (op->src[3] && (op->src[3]->type != src->type || !ggml_is_contiguous(op->src[3]))) ||
         (bias && (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
                   ggml_nelements(bias) != oc))) {
         return false;
@@ -5996,7 +6011,7 @@ static bool ggml_hexagon_supported_conv3d_causal(
     struct htp_conv2d_kernel_params kparams;
     const bool supported = ggml_hexagon_precompute_conv2d_params(sess, op, &kparams) &&
                            ic % kparams.activation_group_channels == 0;
-    if (supported && kd == 1 && !weight->buffer) {
+    if (supported && !weight->buffer) {
         sess->conv2d_weights[weight] = {
             static_cast<uint32_t>(ic), static_cast<uint32_t>(oc)
         };
@@ -6007,8 +6022,9 @@ static bool ggml_hexagon_supported_conv3d_causal(
 static bool ggml_hexagon_supported_rms_norm_mul_silu(const struct ggml_tensor * op) {
     const struct ggml_tensor * src = op->src[0];
     const struct ggml_tensor * weight = op->src[1];
-    return src && weight && src->type == GGML_TYPE_F32 &&
-           weight->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+    return src && weight && weight->type == GGML_TYPE_F32 &&
+           (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
+           (src->type == GGML_TYPE_F32 || src->type == op->type) &&
            ggml_get_op_params_i32(op, 0) == 3 &&
            ggml_is_contiguous(src) && ggml_is_contiguous(weight) &&
            ggml_is_contiguous(op) && ggml_are_same_shape(src, op) &&
@@ -6258,6 +6274,7 @@ static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
         case GGML_OP_CONT:            return HTP_OP_CPY;
         case GGML_OP_GET_ROWS:        return HTP_OP_GET_ROWS;
         case GGML_OP_SET_ROWS:        return HTP_OP_SET_ROWS;
+        case GGML_OP_MEAN:            return HTP_OP_MEAN;
         case GGML_OP_SUM_ROWS:        return HTP_OP_SUM_ROWS;
         case GGML_OP_ARGSORT:         return HTP_OP_ARGSORT;
         case GGML_OP_NORM:            return HTP_OP_NORM;
@@ -7351,6 +7368,7 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             supp = ggml_hexagon_supported_unary(sess, op);
             break;
 
+        case GGML_OP_MEAN:
         case GGML_OP_SUM_ROWS:
             supp = ggml_hexagon_supported_sum_rows(sess, op);
             break;

@@ -360,7 +360,7 @@ static inline void cpy_dma_sametype_sameshape(
 ) {
     const bool contiguous_outer =
         (ne02 == 1 || (nb02 == ne01 * nb01 && nb2 == ne01 * nb1)) &&
-        (ne03 == 1 || (nb03 == ne02 * nb02 && nb3 == ne02 * nb2));
+        (ne03 == 1 || (nb03 == (size_t) ne01 * ne02 * nb01 && nb3 == (size_t) ne01 * ne02 * nb1));
 
     dma_queue * q = octx->ctx->dma[0];
 

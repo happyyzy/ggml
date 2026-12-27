@@ -25,6 +25,12 @@ struct conv2d_prepare_state {
     struct htp_context * ctx;
     float * x;
     const float * src;
+    const struct htp_tensor * input;
+    const struct htp_tensor * history;
+    int32_t first_frame;
+    uint32_t taps;
+    uint32_t channel_stride;
+    uint32_t stride;
     __fp16 * a;
     uint32_t iw;
     uint32_t ih;
@@ -130,7 +136,7 @@ static void conv2d_push_halo_group(
         for (uint32_t c = 0; c < st->group_channels; ++c) {
             __fp16 * d = x + ((size_t) c * st->halo_h + st->dy) * st->halo_w + st->dx;
             const __fp16 * s = (const __fp16 *) st->src +
-                ((size_t) (channel_first + c) * st->ih + st->sy_begin) * st->iw +
+                ((size_t) (channel_first + c) * st->channel_stride + st->sy_begin * st->iw) +
                 st->sx_begin;
             while (!dma_queue_push(q, dma_make_ptr(d, s),
                                    st->halo_w * sizeof(__fp16), st->iw * sizeof(__fp16),
@@ -161,7 +167,7 @@ static void conv2d_push_halo_group(
     }
     for (uint32_t c = 0; c < st->group_channels; ++c) {
         float * d = x + ((size_t) c * st->halo_h + st->dy) * st->halo_w + st->dx;
-        const float * s = st->src + ((size_t) (channel_first + c) * st->ih + st->sy_begin) * st->iw + st->sx_begin;
+        const float * s = st->src + ((size_t) (channel_first + c) * st->channel_stride + st->sy_begin * st->iw) + st->sx_begin;
         while (!dma_queue_push(q, dma_make_ptr(d, s),
                                st->halo_w * sizeof(float), st->iw * sizeof(float),
                                st->copy_w * sizeof(float), st->copy_h)) {
@@ -345,7 +351,7 @@ static void conv2d_prepare_upscale_group_direct_f16(
     }
 }
 
-static void conv2d_prepare_activation_worker(unsigned int nth, unsigned int ith, void * data) {
+static void conv2d_prepare_slice(unsigned int nth, unsigned int ith, void * data) {
     struct conv2d_prepare_state * st = (struct conv2d_prepare_state *) data;
     const uint32_t group_first = fastdiv(st->n_groups * ith, &st->ctx->n_threads_div);
     const uint32_t group_last = fastdiv(st->n_groups * (ith + 1), &st->ctx->n_threads_div);
@@ -356,7 +362,7 @@ static void conv2d_prepare_activation_worker(unsigned int nth, unsigned int ith,
         (size_t) x_slot_first * st->group_channels * channel_elms * element_size;
     dma_queue * q = st->ctx->dma[ith];
     if (ith == 0 && st->wait_weight_dma) {
-        dma_queue_pop(q);
+        dma_queue_flush(q);
     }
     if (group_first == group_last) {
         return;
@@ -406,6 +412,21 @@ static void conv2d_prepare_activation_worker(unsigned int nth, unsigned int ith,
                     const float * row = x + (size_t) sy * st->halo_w;
                         const float * row0 = row + (2 * cp + 0) * channel_elms;
                         const float * row1 = row + (2 * cp + 1) * channel_elms;
+                        if (st->stride == 2) {
+                            for (uint32_t tx = 0; tx < st->x_tiles; ++tx) {
+                                const float * p = row0 + 64 * tx;
+                                const float * q1 = row1 + 64 * tx;
+                                HVX_VectorPair r0 = Q6_W_vdeal_VVR(hvx_vmemu(p+32), hvx_vmemu(p), -4);
+                                HVX_VectorPair r1 = Q6_W_vdeal_VVR(hvx_vmemu(q1+32), hvx_vmemu(q1), -4);
+                                HVX_VectorPair r2 = Q6_W_vdeal_VVR(hvx_vmemu(p+34), hvx_vmemu(p+2), -4);
+                                HVX_VectorPair r3 = Q6_W_vdeal_VVR(hvx_vmemu(q1+34), hvx_vmemu(q1+2), -4);
+                                conv2d_store_activation_triplet(st, sy * st->x_tiles + tx, icb, cp_first + cp,
+                                    hvx_vec_f32_to_f16_shuff(Q6_V_lo_W(r0), Q6_V_lo_W(r1)),
+                                    hvx_vec_f32_to_f16_shuff(Q6_V_hi_W(r0), Q6_V_hi_W(r1)),
+                                    hvx_vec_f32_to_f16_shuff(Q6_V_lo_W(r2), Q6_V_lo_W(r3)));
+                            }
+                            continue;
+                        }
                         HVX_Vector lo0 = hvx_vmemu(row0);
                         HVX_Vector lo1 = hvx_vmemu(row1);
                         for (uint32_t tx = 0; tx < st->x_tiles; ++tx) {
@@ -452,6 +473,30 @@ static void conv2d_prepare_activation_worker(unsigned int nth, unsigned int ith,
         if (st->copy_w != 0 && st->copy_h != 0 && group + 2 < group_last) {
             conv2d_push_halo_group(st, q, group + 2, x_ptr);
         }
+    }
+}
+
+static void conv2d_prepare_activation_worker(unsigned int nth, unsigned int ith, void * data) {
+    struct conv2d_prepare_state slice = *(const struct conv2d_prepare_state *) data;
+    const size_t slab = (size_t) slice.x_tiles * slice.halo_h * slice.activation_k_tiles * HTP_MM_HMX_TILE_N_ELMS;
+    for (uint32_t t = 0; t < slice.taps; ++t) {
+        int32_t frame = slice.first_frame + (int32_t) t;
+        const struct htp_tensor * src = frame < 0 ? slice.history : slice.input;
+        if (frame < 0 && src) {
+            frame += src->ne[2];
+        }
+        if (frame < 0) {
+            size_t begin = slab * ith / nth;
+            memset(slice.a + begin, 0, (slab * (ith + 1) / nth - begin) * sizeof(__fp16));
+        } else {
+            if (src) {
+                slice.src = (const float *) ((const uint8_t *) src->data + (size_t) frame * src->nb[2]);
+                slice.channel_stride = src->nb[3] / (slice.input_f16 ? 2 : 4);
+            }
+            conv2d_prepare_slice(nth, ith, &slice);
+            slice.wait_weight_dma = false;
+        }
+        slice.a += slab;
     }
 }
 
@@ -504,10 +549,13 @@ struct conv2d_store_state {
     uint32_t x_tiles;
     uint32_t m_tiles;
     uint32_t channel_offset;
+    size_t output_plane;
     uint32_t residual_w;
     uint32_t residual_h;
     uint32_t residual_channel_ratio;
     uint32_t residual_factor_t;
+    uint32_t residual_t;
+    uint32_t residual_frame;
     bool final_block;
     atomic_uint * next_pair;
     uint32_t flags;
@@ -526,6 +574,8 @@ struct conv2d_store_context {
     uint32_t residual_h;
     uint32_t residual_channel_ratio;
     uint32_t residual_factor_t;
+    uint32_t residual_t;
+    uint32_t residual_frame;
     uint32_t flags;
     bool output_f16;
 };
@@ -561,10 +611,13 @@ static inline struct conv2d_store_state conv2d_make_store_state(
         .x_tiles = tile->x_tiles,
         .m_tiles = tile->m_tiles,
         .channel_offset = oc_first,
+        .output_plane = ctx->output_plane,
         .residual_w = ctx->residual_w,
         .residual_h = ctx->residual_h,
         .residual_channel_ratio = ctx->residual_channel_ratio,
         .residual_factor_t = ctx->residual_factor_t,
+        .residual_t = ctx->residual_t,
+        .residual_frame = ctx->residual_frame,
         .final_block = final_block,
         .next_pair = NULL,
         .flags = ctx->flags,
@@ -579,10 +632,11 @@ static inline HVX_Vector conv2d_dup_up_residual(
         uint32_t x) {
     const uint32_t global_channel = st->channel_offset + channel;
     const uint32_t source_channel = st->residual_factor_t == 2
-        ? global_channel * st->residual_channel_ratio + st->residual_channel_ratio - 1u
+        ? global_channel * st->residual_channel_ratio + (st->residual_frame & 1u) * (st->residual_channel_ratio - 1u)
         : global_channel * 2u + (y & 1u);
     const float * src = st->residual +
-        ((size_t) source_channel * st->residual_h + y / 2u) * st->residual_w + x / 2u;
+        (((size_t) source_channel * st->residual_t + st->residual_frame / st->residual_factor_t) *
+         st->residual_h + y / 2u) * st->residual_w + x / 2u;
     const HVX_Vector input = hvx_vmemu(src);
     const HVX_VectorPair duplicated = Q6_W_vshuff_VVR(input, input, -4);
     return Q6_V_lo_W(duplicated);
@@ -628,7 +682,7 @@ static void conv2d_store_output_f16_worker(unsigned int nth, unsigned int ith, v
                         planar[j] = Q6_Vh_vdeal_Vh(output);
                     }
                     __fp16 * dst0 = (__fp16 *) st->dst +
-                        ((size_t) channel * st->oh + st->y0 + oy) * st->ow +
+                        ((size_t) channel * st->output_plane + (st->y0 + oy) * st->ow) +
                         st->x0 + tx * HTP_CONV2D_TILE_W;
                     const HVX_Vector row0 = count == 2u
                         ? conv2d_join_f16_halves(planar[0], planar[1]) : planar[0];
@@ -639,7 +693,7 @@ static void conv2d_store_output_f16_worker(unsigned int nth, unsigned int ith, v
                         hvx_vec_store_u(dst0, valid_count * sizeof(__fp16), row0);
                     }
                     if (channel + 1u < st->oc) {
-                        __fp16 * dst1 = dst0 + (size_t) st->oh * st->ow;
+                        __fp16 * dst1 = dst0 + st->output_plane;
                         const HVX_Vector p0 = Q6_V_vror_VR(planar[0], 64);
                         const HVX_Vector p1 = count == 2u
                             ? Q6_V_vror_VR(planar[1], 64) : p0;
@@ -688,7 +742,7 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void 
             const HVX_Vector bias1 = hvx_vec_splat_f32(
                 (st->flags & HTP_CONV2D_BIAS) && channel + 1 < st->oc
                     ? st->bias[channel + 1] : 0.0f);
-            const size_t plane = (size_t) st->oh * st->ow;
+            const size_t plane = st->output_plane;
             const bool direct_residual = (st->flags & HTP_CONV2D_RESIDUAL) != 0;
             const bool dup_up_residual = (st->flags & HTP_CONV2D_DUP_UP_RESIDUAL) != 0;
             const float * residual0 = direct_residual
@@ -725,8 +779,8 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void 
                         (st->c + ((size_t) nt * st->m_tiles + mt) *
                          HTP_MM_HMX_TILE_N_ELMS);
                     const HVX_VectorPair rows = hvx_vec_f16_to_f32_shuff(tile[rp]);
-                    float * dst = st->dst + ((size_t) channel * st->oh + st->y0 + oy) *
-                                  st->ow + st->x0 + tx * HTP_CONV2D_TILE_W;
+                    float * dst = st->dst + (size_t) channel * st->output_plane +
+                                  (st->y0 + oy) * st->ow + st->x0 + tx * HTP_CONV2D_TILE_W;
                     HVX_Vector row0 = hvx_vec_add_f32_f32(Q6_V_lo_W(rows), bias0);
                     if (dup_up_residual) {
                         row0 = hvx_vec_add_f32_f32(
@@ -744,7 +798,7 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void 
                         hvx_vec_store_u(dst, valid_count * sizeof(float), row0);
                     }
                     if (channel + 1 < st->oc) {
-                        float * dst1 = dst + (size_t) st->oh * st->ow;
+                        float * dst1 = dst + st->output_plane;
                         HVX_Vector row1 = hvx_vec_add_f32_f32(Q6_V_hi_W(rows), bias1);
                         if (dup_up_residual) {
                             row1 = hvx_vec_add_f32_f32(
@@ -780,6 +834,8 @@ struct conv2d_hmx_job {
     uint32_t nt;
     uint32_t kt;
     uint32_t kh;
+    uint32_t taps;
+    uint32_t stride;
     uint32_t x_tiles;
     uint32_t tile_h;
     uint32_t ic_blocks;
@@ -802,6 +858,8 @@ static inline struct conv2d_hmx_job conv2d_make_hmx_job(
         .nt = tile->m_tiles,
         .kt = kp->k_tiles,
         .kh = kp->kh,
+        .taps = kp->taps,
+        .stride = kp->stride,
         .x_tiles = tile->x_tiles,
         .tile_h = tile->tile_h,
         .ic_blocks = kp->ic_padded / 32u,
@@ -826,32 +884,29 @@ static inline void conv2d_hmx_mpy_tiles(
     }
 }
 
-static void conv2d_hmx_3x3(const struct conv2d_hmx_job * job) {
+// Each temporal plane is tiled as an independent 2D filter. Keep the
+// accumulator live across all spatial rows and temporal taps.
+static void conv2d_hmx_stencil(const struct conv2d_hmx_job * job) {
     asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) job->scales));
-
-    const uint32_t activation_k_tiles = 3 * job->ic_blocks;
-    const size_t activation_stride =
-        (size_t) activation_k_tiles * HTP_MM_HMX_TILE_N_ELMS;
-    const size_t weight_row_stride =
-        (size_t) 3 * activation_stride;
-    const uint32_t m_tiles = job->x_tiles * job->tile_h;
-
+    const uint32_t kh = job->kh;
+    const uint32_t k = kh * job->ic_blocks;
+    const size_t pitch = (size_t) k * HTP_MM_HMX_TILE_N_ELMS;
+    const size_t input_plane = ((job->tile_h - 1) * job->stride + kh) * job->x_tiles * pitch;
+    const size_t weight_plane = job->mt * kh * pitch;
     for (uint32_t r = 0; r < job->mt; ++r) {
-        const __fp16 * weight_row = job->a + r * weight_row_stride;
         for (uint32_t oy = 0; oy < job->tile_h; ++oy) {
             for (uint32_t tx = 0; tx < job->x_tiles; ++tx) {
                 asm volatile(HMX_CLRACC_F16());
-                for (uint32_t ky = 0; ky < 3; ++ky) {
-                    const __fp16 * row = weight_row + ky * activation_stride;
-                    const __fp16 * col = job->b +
-                        ((size_t) (oy + ky) * job->x_tiles + tx) * activation_stride;
-                    conv2d_hmx_mpy_tiles(&row, &col, activation_k_tiles);
+                for (uint32_t t = 0; t < job->taps; ++t) {
+                    for (uint32_t y = 0; y < kh; ++y) {
+                        const __fp16 * row = job->a + t * weight_plane + (r * kh + y) * pitch;
+                        const __fp16 * col = job->b + t * input_plane +
+                            ((oy * job->stride + y) * job->x_tiles + tx) * pitch;
+                        conv2d_hmx_mpy_tiles(&row, &col, k);
+                    }
                 }
-                __fp16 * out = job->c +
-                    ((size_t) r * m_tiles + oy * job->x_tiles + tx) *
-                    HTP_MM_HMX_TILE_N_ELMS;
-                asm volatile(HMX_STORE_AFTER_F16("%0", "%1") :
-                             : "r"(out), "r"(0) : "memory");
+                __fp16 * out = job->c + ((size_t) r * job->nt + oy * job->x_tiles + tx) * HTP_MM_HMX_TILE_N_ELMS;
+                asm volatile(HMX_STORE_AFTER_F16("%0", "%1") :: "r"(out), "r"(0) : "memory");
             }
         }
     }
@@ -859,8 +914,8 @@ static void conv2d_hmx_3x3(const struct conv2d_hmx_job * job) {
 
 static void conv2d_hmx_worker(void * data) {
     struct conv2d_hmx_job * job = (struct conv2d_hmx_job *) data;
-    if (job->kh == 3) {
-        conv2d_hmx_3x3(job);
+    if (job->kh == 3 || job->taps > 1) {
+        conv2d_hmx_stencil(job);
     } else {
         core_dot_chunk_fp16(job->c, job->a, job->b, job->scales,
                             job->mt, job->nt, job->kt);
@@ -884,10 +939,10 @@ static void conv2d_init_prepare_state(
     const bool upscale2 = (kp->flags & HTP_CONV2D_UPSCALE2) != 0;
     const uint32_t iw = upscale2 ? octx->dst->ne[0] : src->ne[0];
     const uint32_t ih = upscale2 ? octx->dst->ne[1] : src->ne[1];
-    const uint32_t halo_w = tile_w + octx->src[0]->ne[0] - 1;
-    const uint32_t halo_h = tile_h + octx->src[0]->ne[1] - 1;
-    const int32_t sx0 = (int32_t) x0 - p0;
-    const int32_t sy0 = (int32_t) y0 - p1;
+    const uint32_t halo_w = (tile_w - 1) * kp->stride + kp->kw;
+    const uint32_t halo_h = (tile_h - 1) * kp->stride + kp->kh;
+    const int32_t sx0 = (int32_t) x0 * kp->stride - p0;
+    const int32_t sy0 = (int32_t) y0 * kp->stride - p1;
     const int32_t sx_begin = sx0 < 0 ? 0 : sx0;
     const int32_t sy_begin = sy0 < 0 ? 0 : sy0;
     const int32_t sx_end = hex_smin((int32_t) iw, sx0 + (int32_t) halo_w);
@@ -897,6 +952,13 @@ static void conv2d_init_prepare_state(
         .ctx = octx->ctx,
         .x = x,
         .src = (const float *) src->data,
+        .channel_stride = src->ne[0] * src->ne[1],
+        .stride = kp->stride,
+        .input = (kp->flags & HTP_CONV2D_CAUSAL3D) ? src : NULL,
+        .history = (kp->flags & HTP_CONV2D_HISTORY) ? octx->src[3] : NULL,
+        .first_frame = (kp->flags & HTP_CONV2D_CAUSAL3D) && kp->taps > 1 ?
+                       octx->op_params[9] * octx->op_params[7] - octx->op_params[8] : octx->op_params[9],
+        .taps = kp->taps,
         .a = a,
         .iw = iw,
         .ih = ih,
@@ -917,7 +979,7 @@ static void conv2d_init_prepare_state(
         .ic_blocks = kp->ic_padded / 32,
         .n_groups = kp->ic / kp->activation_group_channels,
         .group_channels = kp->activation_group_channels,
-        .k_tiles = kp->k_tiles,
+        .k_tiles = kp->k_tiles / kp->taps,
         .activation_k_tiles = kp->activation_k_tiles,
         .tile_w = tile_w,
         .tile_h = tile_h,
@@ -954,7 +1016,7 @@ static void conv2d_prepare_activation(
     if (kp->ic != kp->ic_padded) {
         const size_t bytes = (size_t) state.x_tiles * state.halo_h *
                              state.activation_k_tiles * HTP_CONV2D_TILE_BYTES;
-        memset(a, 0, bytes);
+        memset(a, 0, bytes * kp->taps);
     }
     work_queue_run(octx->ctx->work_queue, conv2d_prepare_activation_worker, &state, octx->n_threads);
 }
@@ -1073,7 +1135,17 @@ static void conv2d_pipeline_worker(unsigned int nth, unsigned int ith, void * da
     conv2d_store_output_worker(nth, ith, &st->store);
 }
 
-int op_conv2d(struct htp_ops_context * octx) {
+static void conv2d_push_weights(dma_queue * q, const struct htp_conv2d_kernel_params * kp,
+                                const struct htp_tensor * weight, __fp16 * dst, uint32_t first, uint32_t count) {
+    const size_t stride = kp->k_tiles / kp->taps * HTP_CONV2D_TILE_BYTES;
+    const uint8_t * src = (const uint8_t *) weight->data + first * stride;
+    for (uint32_t t = kp->kd - kp->taps; t < kp->kd; ++t) {
+        dma_queue_push_single_1d(q, dma_make_ptr(dst, src + t * kp->n_tiles * stride), count * stride);
+        dst += count * stride / sizeof(*dst);
+    }
+}
+
+static int conv2d_frame(struct htp_ops_context * octx) {
     const struct htp_tensor * weight = octx->src[0];
     const struct htp_tensor * src = octx->src[1];
     const struct htp_tensor * dst = octx->dst;
@@ -1084,14 +1156,13 @@ int op_conv2d(struct htp_ops_context * octx) {
     if (weight->type != HTP_TYPE_F16 ||
         (src->type != HTP_TYPE_F32 && src->type != HTP_TYPE_F16) ||
         (dst->type != HTP_TYPE_F32 && dst->type != HTP_TYPE_F16) ||
-        (src->type == HTP_TYPE_F16 && dst->type != HTP_TYPE_F16) ||
+        (!causal3d && src->type == HTP_TYPE_F16 && dst->type != HTP_TYPE_F16) ||
         kp->vtcm_size > octx->ctx->vtcm_size) {
         return HTP_STATUS_NO_SUPPORT;
     }
     if ((!causal3d && (src->ne[2] != kp->ic || src->ne[3] != 1 ||
                        dst->ne[2] != kp->oc || dst->ne[3] != 1)) ||
-        (causal3d && (src->ne[2] != 1 || src->ne[3] != kp->ic ||
-                      dst->ne[2] != 1 || dst->ne[3] != kp->oc ||
+        (causal3d && (src->ne[3] != kp->ic || dst->ne[3] != kp->oc ||
                       weight->ne[0] != kp->kw || weight->ne[1] != kp->kh ||
                       weight->ne[2] != kp->kd ||
                       weight->ne[3] != kp->ic * kp->oc))) {
@@ -1103,11 +1174,12 @@ int op_conv2d(struct htp_ops_context * octx) {
          octx->src[2]->ne[2] * octx->src[2]->ne[3] != kp->oc)) {
         return HTP_STATUS_NO_SUPPORT;
     }
+    const struct htp_tensor * skip = octx->src[(kp->flags & HTP_CONV2D_HISTORY) ? 4 : 3];
     if ((kp->flags & HTP_CONV2D_RESIDUAL) &&
-        (!octx->src[3] ||
-         octx->src[3]->ne[0] != dst->ne[0] || octx->src[3]->ne[1] != dst->ne[1] ||
-         octx->src[3]->ne[2] != dst->ne[2] || octx->src[3]->ne[3] != dst->ne[3] ||
-         octx->src[3]->type != dst->type)) {
+        (!skip ||
+         skip->ne[0] != dst->ne[0] || skip->ne[1] != dst->ne[1] ||
+         skip->ne[2] != dst->ne[2] || skip->ne[3] != dst->ne[3] ||
+         skip->type != dst->type)) {
         return HTP_STATUS_NO_SUPPORT;
     }
     if ((kp->flags & HTP_CONV2D_DUP_UP_RESIDUAL) &&
@@ -1115,7 +1187,6 @@ int op_conv2d(struct htp_ops_context * octx) {
          src->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 ||
          octx->src[3]->ne[0] * 2u != dst->ne[0] ||
          octx->src[3]->ne[1] * 2u != dst->ne[1] ||
-         octx->src[3]->ne[2] != 1 ||
          !((kp->residual_factor_t == 2 &&
             (octx->src[3]->ne[3] == kp->oc || octx->src[3]->ne[3] == 2u * kp->oc)) ||
            (kp->residual_factor_t == 1 && octx->src[3]->ne[3] == 2u * kp->oc)))) {
@@ -1160,7 +1231,7 @@ int op_conv2d(struct htp_ops_context * octx) {
                        ? (const float *) octx->src[2]->data : NULL;
     const float * residual = (kp->flags & (HTP_CONV2D_RESIDUAL |
                                            HTP_CONV2D_DUP_UP_RESIDUAL))
-                           ? (const float *) octx->src[3]->data : NULL;
+                           ? (const float *) skip->data : NULL;
     const uint32_t residual_w = residual ? octx->src[3]->ne[0] : 0;
     const uint32_t residual_h = residual ? octx->src[3]->ne[1] : 0;
     const uint32_t residual_channel_ratio =
@@ -1172,13 +1243,15 @@ int op_conv2d(struct htp_ops_context * octx) {
         .dst = (float *) dst->data,
         .bias = bias,
         .residual = residual,
-        .output_plane = (size_t) ow * oh,
+        .output_plane = (size_t) ow * oh * (causal3d ? dst->ne[2] : 1),
         .ow = ow,
         .oh = oh,
         .residual_w = residual_w,
         .residual_h = residual_h,
         .residual_channel_ratio = residual_channel_ratio,
         .residual_factor_t = kp->residual_factor_t,
+        .residual_t = residual ? skip->ne[2] : 0,
+        .residual_frame = octx->op_params[10],
         .flags = kp->flags,
         .output_f16 = dst->type == HTP_TYPE_F16,
     };
@@ -1195,12 +1268,7 @@ int op_conv2d(struct htp_ops_context * octx) {
             if (causal3d && !causal3d_prepacked) {
                 conv3d_pack_current_slice(octx, kp, 0, first_oc_count, bbuf[0]);
             } else {
-                if (!dma_queue_push(q,
-                        dma_make_ptr(bbuf[0], (const void *) (uintptr_t) weight->data),
-                        HTP_CONV2D_TILE_BYTES, HTP_CONV2D_TILE_BYTES,
-                        HTP_CONV2D_TILE_BYTES, kp->k_tiles * first_n_tiles)) {
-                    return HTP_STATUS_INTERNAL_ERR;
-                }
+                conv2d_push_weights(q, kp, weight, bbuf[0], 0, first_n_tiles);
             }
 
             htp_trace_event_start(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_A_PREP, block);
@@ -1236,16 +1304,7 @@ int op_conv2d(struct htp_ops_context * octx) {
                         conv3d_pack_current_slice(octx, kp, next_oc_first,
                                                   next_oc_count, bbuf[next_slot]);
                     } else {
-                        const uint8_t * weight_src =
-                            (const uint8_t *) (uintptr_t) weight->data +
-                            (size_t) next_n_tile_first * kp->k_tiles *
-                            HTP_CONV2D_TILE_BYTES;
-                        if (!dma_queue_push(q,
-                                dma_make_ptr(bbuf[next_slot], weight_src),
-                                HTP_CONV2D_TILE_BYTES, HTP_CONV2D_TILE_BYTES,
-                                HTP_CONV2D_TILE_BYTES, kp->k_tiles * next_n_tiles)) {
-                            return HTP_STATUS_INTERNAL_ERR;
-                        }
+                        conv2d_push_weights(q, kp, weight, bbuf[next_slot], next_n_tile_first, next_n_tiles);
                     }
 
                     jobs[next_slot] = conv2d_make_hmx_job(
@@ -1256,7 +1315,7 @@ int op_conv2d(struct htp_ops_context * octx) {
                 hmx_queue_pop(octx->ctx->hmx_queue);
                 if (has_next) {
                     if (!causal3d || causal3d_prepacked) {
-                        dma_queue_pop(q);
+                        dma_queue_flush(q);
                     }
                     const uint32_t next_slot = (chunk + 1u) & 1u;
                     hmx_queue_push(octx->ctx->hmx_queue,
@@ -1284,12 +1343,7 @@ int op_conv2d(struct htp_ops_context * octx) {
 
     const bool weight_dma = !causal3d || causal3d_prepacked;
     if (weight_dma) {
-        if (!dma_queue_push(q,
-                dma_make_ptr(bbuf[0], (const void *) (uintptr_t) weight->data),
-                HTP_CONV2D_TILE_BYTES, HTP_CONV2D_TILE_BYTES,
-                HTP_CONV2D_TILE_BYTES, kp->k_tiles * kp->n_tiles)) {
-            return HTP_STATUS_INTERNAL_ERR;
-        }
+        conv2d_push_weights(q, kp, weight, bbuf[0], 0, kp->n_tiles);
     } else {
         conv3d_pack_current_slice(octx, kp, 0, oc, bbuf[0]);
     }
@@ -1342,5 +1396,57 @@ int op_conv2d(struct htp_ops_context * octx) {
         htp_trace_event_stop(&octx->ctx->trace[0], HTP_TRACE_EVT_HVX_O_PROC, block);
     }
 
+    return HTP_STATUS_OK;
+}
+
+int op_conv2d(struct htp_ops_context * octx) {
+    const struct htp_conv2d_kernel_params * kp = (const void *) octx->kernel_params;
+    const bool causal = (kp->flags & HTP_CONV2D_CAUSAL3D) != 0;
+    const int axis = causal ? 2 : 3;
+    const uint32_t frames = octx->dst->ne[axis];
+    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
+        return HTP_STATUS_OK;
+    }
+    if (kp->taps > 1 && !(octx->src[0]->flags & HTP_TENSOR_CONV2D)) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (kp->flags & HTP_CONV2D_TRANSFORM) {
+        if (!causal) {
+            return op_upscale_frames(octx, kp);
+        }
+        int status = wino_conv(octx, kp);
+        if (status != HTP_STATUS_VTCM_TOO_SMALL) {
+            return status;
+        }
+    }
+    const int residual = (kp->flags & HTP_CONV2D_HISTORY) ? 4 : 3;
+    struct htp_ops_context ctx = *octx;
+    struct htp_tensor src = *octx->src[1], dst = *octx->dst, skip;
+    ctx.src[1] = &src;
+    ctx.dst = &dst;
+    if (kp->flags & HTP_CONV2D_TRANSFORM) {
+        ctx.src[4] = octx->src[5];
+    }
+    if (!causal) {
+        src.ne[3] = dst.ne[3] = 1;
+    }
+    for (uint32_t t = 0; t < frames; ++t) {
+        ctx.op_params[9] = causal ? t : 0;
+        ctx.op_params[10] = frames == 1 && kp->residual_factor_t == 2 ? 1 : t;
+        dst.data = octx->dst->data + t * dst.nb[axis];
+        if (!causal) {
+            src.data = octx->src[1]->data + t * src.nb[3];
+        }
+        if (kp->flags & HTP_CONV2D_RESIDUAL) {
+            skip = *octx->src[(kp->flags & HTP_CONV2D_TRANSFORM) ? 5 : residual];
+            skip.data += t * skip.nb[axis];
+            skip.ne[3] = dst.ne[3];
+            ctx.src[residual] = &skip;
+        }
+        const int ret = conv2d_frame(&ctx);
+        if (ret != HTP_STATUS_OK) {
+            return ret;
+        }
+    }
     return HTP_STATUS_OK;
 }

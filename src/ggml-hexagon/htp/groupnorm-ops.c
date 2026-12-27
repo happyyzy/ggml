@@ -14,6 +14,8 @@ struct rms_norm_mul_silu_state {
     const float * src;
     const float * weight;
     float * dst;
+    __fp16 * half;
+    bool half_input;
     float * stats;
     uint32_t spatial;
     uint32_t channels;
@@ -23,9 +25,10 @@ struct rms_norm_mul_silu_state {
 
 static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void * data) {
     const struct rms_norm_mul_silu_state * st = (const struct rms_norm_mul_silu_state *) data;
-    const uint32_t nvec = st->count / 32u;
-    const uint32_t first = (uint64_t) nvec * ith / nth;
-    const uint32_t last = (uint64_t) nvec * (ith + 1u) / nth;
+    const uint32_t nvec = st->half ? (st->count + 63) / 64 : st->count / 32u;
+    const uint32_t step = st->half ? 2 : 1;
+    const uint32_t first = ((uint64_t) nvec * ith / nth) * step;
+    const uint32_t last = ((uint64_t) nvec * (ith + 1u) / nth) * step;
     const HVX_Vector inv_channels = hvx_vec_splat_f32(1.0f / (float) st->channels);
     const HVX_Vector epsilon = hvx_vec_splat_f32(st->epsilon);
     const HVX_Vector one = hvx_vec_splat_f32(1.0f);
@@ -38,6 +41,14 @@ static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void * 
     }
     for (uint32_t c = 0; c < st->channels; ++c) {
         const float * src = st->src + (size_t) c * st->spatial;
+        if (st->half_input) {
+            for (uint32_t b = first; b < last; b += 2) {
+                size_t index = (size_t) c * st->spatial + b * 32;
+                HVX_VectorPair pair = hvx_vec_f16_to_f32(hvx_vmem(st->half + index));
+                hvx_vmem(st->dst + index) = Q6_V_lo_W(pair);
+                hvx_vmem(st->dst + index + 32) = Q6_V_hi_W(pair);
+            }
+        }
         for (uint32_t block = first; block < last; ++block) {
             const HVX_Vector x = hvx_vmemu(src + (size_t) block * 32u);
             stats[block] = hvx_vec_add_f32_f32(
@@ -51,17 +62,23 @@ static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void * 
     for (uint32_t c = 0; c < st->channels; ++c) {
         const size_t channel_offset = (size_t) c * st->spatial;
         const HVX_Vector scale = hvx_vec_splat_f32(st->weight[c]);
-        for (uint32_t block = first; block < last; ++block) {
+        for (uint32_t block = first; block < last; block += step) {
             const size_t index = channel_offset + (size_t) block * 32u;
-            HVX_Vector y = hvx_vec_mul_f32_f32(hvx_vmemu(st->src + index), stats[block]);
-            y = hvx_vec_mul_f32_f32(y, scale);
-            y = hvx_vec_mul_f32_f32(y,
-                hvx_vec_fast_sigmoid_f32_guard(y, one, max_exp, min_exp));
-            hvx_vmemu(st->dst + index) = y;
+            HVX_Vector out[2];
+            for (uint32_t i = 0; i < step; ++i) {
+                HVX_Vector y = hvx_vec_mul_f32_f32(hvx_vmem(st->src + index + 32 * i), stats[block + i]);
+                y = hvx_vec_mul_f32_f32(y, scale);
+                out[i] = hvx_vec_mul_f32_f32(y, hvx_vec_fast_sigmoid_f32_guard(y, one, max_exp, min_exp));
+            }
+            if (st->half) {
+                hvx_vmem(st->half + index) = hvx_vec_f32_to_f16(out[0], out[1]);
+            } else {
+                hvx_vmem(st->dst + index) = out[0];
+            }
         }
     }
 
-    if (ith == 0) {
+    if (ith == 0 && !st->half) {
         const uint32_t first_tail = nvec * 32u;
         for (uint32_t local = first_tail; local < st->count; ++local) {
             float square = 0.0f;
@@ -89,9 +106,9 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
     const uint64_t weight_elems = weight ? (uint64_t) weight->ne[0] * weight->ne[1] *
                                            weight->ne[2] * weight->ne[3] : 0;
     if (!src || !weight || !dst || octx->op_params[0] != 3 ||
-        src->type != HTP_TYPE_F32 || weight->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 ||
-        src->ne[0] != dst->ne[0] || src->ne[1] != dst->ne[1] ||
-        src->ne[2] != dst->ne[2] || src->ne[3] != dst->ne[3] ||
+        (src->type != HTP_TYPE_F32 && src->type != HTP_TYPE_F16) || weight->type != HTP_TYPE_F32 ||
+        (dst->type != HTP_TYPE_F32 && dst->type != HTP_TYPE_F16) || src->ne[0] != dst->ne[0] ||
+        src->ne[1] != dst->ne[1] || src->ne[2] != dst->ne[2] || src->ne[3] != dst->ne[3] ||
         weight_elems != src->ne[3]) {
         return HTP_STATUS_NO_SUPPORT;
     }
@@ -101,8 +118,12 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
 
     const uint32_t full_spatial = src->ne[0] * src->ne[1] * src->ne[2];
     const uint32_t channels = src->ne[3];
-    const uint32_t chunk = ((octx->ctx->vtcm_size - 128u) /
-                            ((3u * channels + 1u) * sizeof(float))) & ~31u;
+    const bool half = dst->type == HTP_TYPE_F16;
+    const uint32_t out_size = half ? 2 : 4;
+    const uint32_t in_size = src->type == HTP_TYPE_F16 ? 2 : 4;
+    if (in_size == 2 && !half)
+        return HTP_STATUS_NO_SUPPORT;
+    const uint32_t chunk = ((octx->ctx->vtcm_size - 128u) / ((half ? 18u : 12u) * channels + 4u)) & ~63u;
     if (chunk == 0) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
@@ -113,7 +134,7 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
         .epsilon = epsilon,
     };
     dma_queue * queue = octx->ctx->dma[0];
-    const uint32_t tile_stride = channels * chunk;
+    const uint32_t tile_stride = channels * chunk * (half ? 3 : 2) / 2;
     float * tiles[3] = {
         (float *) octx->ctx->vtcm_base,
         (float *) octx->ctx->vtcm_base + tile_stride,
@@ -122,18 +143,17 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
     float * stats = (float *) ((uintptr_t) (tiles[2] + tile_stride + 31u) & ~(uintptr_t) 127u);
     const uint32_t n_chunks = (full_spatial + chunk - 1u) / chunk;
 
+    const uint32_t input_offset = in_size == 2 ? channels * chunk : 0;
+    state.half_input = in_size == 2;
     const uint32_t first_count = hex_smin(chunk, full_spatial);
-    if (!dma_queue_push(queue,
-                           dma_make_ptr(tiles[0], (const float *) src->data),
-                           chunk * sizeof(float), full_spatial * sizeof(float),
-                           first_count * sizeof(float), channels)) {
+    if (!dma_queue_push(queue, dma_make_ptr(tiles[0] + input_offset, (const void *) src->data), chunk * in_size,
+                        full_spatial * in_size, first_count * in_size, channels)) {
         return HTP_STATUS_INTERNAL_ERR;
     }
 
     for (uint32_t index = 0; index < n_chunks; ++index) {
         const uint32_t offset = index * chunk;
         const uint32_t count = hex_smin(chunk, full_spatial - offset);
-        const uint32_t row_bytes = count * sizeof(float);
         float * tile = tiles[index % 3u];
         if (index >= 2u) {
             (void) dma_queue_pop(queue);
@@ -144,16 +164,16 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
             const uint32_t next_offset = offset + chunk;
             const uint32_t next_count = hex_smin(chunk, full_spatial - next_offset);
             if (!dma_queue_push(queue,
-                                   dma_make_ptr(tiles[(index + 1u) % 3u],
-                                                (const float *) src->data + next_offset),
-                                   chunk * sizeof(float), full_spatial * sizeof(float),
-                                   next_count * sizeof(float), channels)) {
+                                dma_make_ptr(tiles[(index + 1u) % 3u] + input_offset,
+                                             (const uint8_t *) src->data + next_offset * in_size),
+                                chunk * in_size, full_spatial * in_size, next_count * in_size, channels)) {
                 return HTP_STATUS_INTERNAL_ERR;
             }
         }
 
         state.src = tile;
         state.dst = tile;
+        state.half = half ? (__fp16 *) (tile + channels * chunk) : NULL;
         state.stats = stats;
         state.spatial = chunk;
         state.count = count;
@@ -162,9 +182,9 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
         asm volatile("syncht" ::: "memory");
 
         if (!dma_queue_push(queue,
-                               dma_make_ptr((float *) dst->data + offset, tile),
-                               full_spatial * sizeof(float), chunk * sizeof(float),
-                               row_bytes, channels)) {
+                            dma_make_ptr((uint8_t *) dst->data + offset * out_size,
+                                         half ? (const void *) state.half : (const void *) tile),
+                            full_spatial * out_size, chunk * out_size, count * out_size, channels)) {
             return HTP_STATUS_INTERNAL_ERR;
         }
     }

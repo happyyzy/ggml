@@ -47,6 +47,7 @@ add_library(${HTP_LIB} SHARED
     im2col-ops.c
     allreduce-ops.c
     conv2d-ops.c
+    wino.c
     groupnorm-ops.c
     qknorm-rope-ops.c
     modulation-ops.c

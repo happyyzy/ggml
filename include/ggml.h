@@ -1466,6 +1466,14 @@ extern "C" {
             int                   norm_dim,
             float                 eps);
 
+    GGML_API struct ggml_tensor * ggml_rms_norm_mul_silu_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * weight,
+            int                   norm_dim,
+            float                 eps,
+            enum ggml_type        result_type);
+
     // Split ne[1] at split and apply x + x*scale + shift to each token range.
     // If scale1 and shift1 are NULL, scale0 and shift0 are used for both ranges.
     GGML_API struct ggml_tensor * ggml_modulate(
@@ -2394,7 +2402,6 @@ extern "C" {
             int                   n_batch,
             int                   n_channels_out);
 
-    // Single-frame causal Conv3D. Earlier temporal taps are implicit zeroes.
     GGML_API struct ggml_tensor * ggml_conv_3d_causal(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -2407,6 +2414,24 @@ extern "C" {
             int                   p1,
             int                   d0,
             int                   d1);
+
+    // History holds the preceding frames, oldest first. Missing frames are zero.
+    GGML_API struct ggml_tensor * ggml_conv_3d_causal_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * bias,
+            int                   channels,
+            int                   s0,
+            int                   s1,
+            int                   p0,
+            int                   p1,
+            int                   d0,
+            int                   d1,
+            struct ggml_tensor  * history,
+            int                   stride_t,
+            int                   pad_t,
+            enum ggml_type        result_type);
 
     enum ggml_op_pool {
         GGML_OP_POOL_MAX,
