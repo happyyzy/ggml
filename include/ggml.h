@@ -612,6 +612,7 @@ extern "C" {
         GGML_OP_CONV_2D_BIAS,
         GGML_OP_CONV_2D_UPSCALE,
         GGML_OP_MUL_MAT_CONVROT,
+        GGML_OP_VSA,
 
         GGML_OP_COUNT,
     };
@@ -1419,6 +1420,19 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             float                 eps);
+
+    // Q, K, V and gate are [D, tokens, heads]. Returns [D, heads, tokens].
+    // Each column of order lists a tile's token indices, padded with -1.
+    // Prefix tiles attend densely. Video tiles keep the prefix and top-k video tiles.
+    GGML_API struct ggml_tensor * ggml_vsa(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * order,
+            int                   prefix_tiles,
+            int                   keep);
 
     // Pass NULL for weight to apply only interleaved RoPE and the output transpose.
     GGML_API struct ggml_tensor * ggml_qknorm_rope(

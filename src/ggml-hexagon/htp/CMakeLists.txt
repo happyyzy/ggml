@@ -25,6 +25,7 @@ add_library(${HTP_LIB} SHARED
     htp-tensor.c
     matmul-ops.c
     flash-attn-ops.c
+    vsa-ops.c
     gated-delta-net-ops.c
     binary-ops.c
     unary-ops.c

@@ -46,6 +46,19 @@ static const int16_t d_tile_scatter_offsets[64] __attribute__((aligned(128))) = 
     0,        0,
     0,        0,
 };
+// For x <= 0, adding 10 to the half exponent scales x by 1024 before
+// conversion to Q10. Correct the linear mantissa with the approximation
+// 1024 * (1 + f - 2^f) ~= f * (1 - f) * (311 + 79*f), where f is Q15.
+// The -15 cutoff maps to zero in the resulting binary16 representation.
+static inline HVX_Vector fa_exp2(HVX_Vector x) {
+    x = Q6_Vhf_vmax_VhfVhf(x, hvx_vec_splat_f16(-15.0f));
+    HVX_Vector q = Q6_Vh_equals_Vhf(Q6_Vh_vadd_VhVh(x, Q6_Vh_vsplat_R(10 << 10)));
+    HVX_Vector f = Q6_Vh_vasl_VhR(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 5);
+    HVX_Vector t = Q6_Vh_vsub_VhVh(f, Q6_Vh_vmpy_VhVh_s1_rnd_sat(f, f));
+    HVX_Vector c = Q6_Vh_vadd_VhVh(Q6_Vh_vsplat_R(311), Q6_Vh_vmpy_VhVh_s1_rnd_sat(f, Q6_Vh_vsplat_R(79)));
+    return Q6_Vh_vsub_VhVh(Q6_Vh_vadd_VhVh(q, Q6_Vh_vsplat_R(0x3c00)), Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, c));
+}
+
 // Inner HMX tile computation kernels
 
 static void hmx_fa_qk_dot_tile(
@@ -116,7 +129,7 @@ static void hmx_fa_qk_dot_tile(
     );
 }
 
-static void hmx_fa_o_update_tile(
+static inline void hmx_fa_o_update_tile(
     const __fp16 * d_diag,
     const __fp16 * o_rc,
     const __fp16 * p_tile_in,

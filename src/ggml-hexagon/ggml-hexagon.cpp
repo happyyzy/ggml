@@ -6260,6 +6260,7 @@ static void ggml_backend_hexagon_free(ggml_backend_t backend) {
 
 static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
     switch (t->op) {
+        case GGML_OP_VSA:             return HTP_OP_VSA;
         case GGML_OP_FLASH_ATTN_EXT:  return HTP_OP_FLASH_ATTN_EXT;
         case GGML_OP_MUL_MAT:         return HTP_OP_MUL_MAT;
         case GGML_OP_MUL_MAT_CONVROT: return HTP_OP_MUL_MAT_CONVROT;
@@ -7415,6 +7416,13 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             supp = ggml_hexagon_supported_rope(sess, op);
             break;
 
+        case GGML_OP_VSA:
+            supp = sess->n_hmx && op->src[0]->ne[0] == 128 && op->src[4]->ne[0] == 64 &&
+                   ggml_is_contiguous(op->src[4]) && op->src[4]->ne[1] <= 1024 && sess->vtcm_size >= 8 * 1024 * 1024;
+            for (int i = 0; i < 4 && supp; ++i) {
+                supp = op->src[i]->type == GGML_TYPE_F32 && op->src[i]->nb[0] == sizeof(float);
+            }
+            break;
         case GGML_OP_FLASH_ATTN_EXT:
             supp = ggml_hexagon_supported_flash_attn_ext(sess, op);
             break;

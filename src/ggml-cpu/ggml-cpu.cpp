@@ -480,6 +480,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_QKNORM_ROPE:
         case GGML_OP_GROUP_NORM_AFFINE_SILU:
         case GGML_OP_RMS_NORM_MUL_SILU:
+        case GGML_OP_VSA:
         case GGML_OP_CONV_3D_CAUSAL:
         case GGML_OP_CONV_2D_BIAS:
         case GGML_OP_CONV_2D_UPSCALE:

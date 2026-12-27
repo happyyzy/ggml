@@ -1118,9 +1118,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CONV_2D_BIAS",
     "CONV_2D_UPSCALE",
     "MUL_MAT_CONVROT",
+    "VSA",
 };
 
-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1244,9 +1245,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "conv2d(x)+b",
     "conv2d(upscale(x))",
     "convrot(x)*w*s",
+    "vsa(q,k,v,gate,order)",
 };
 
-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3225,6 +3227,32 @@ struct ggml_tensor * ggml_rms_norm_inplace(
         struct ggml_tensor  * a,
         float                 eps) {
     return ggml_rms_norm_impl(ctx, a, eps, true);
+}
+
+struct ggml_tensor * ggml_vsa(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * order,
+        int                   prefix_tiles,
+        int                   keep) {
+    GGML_ASSERT(ggml_are_same_shape(q, k) && ggml_are_same_shape(q, v) && ggml_are_same_shape(q, gate));
+    GGML_ASSERT(ggml_is_3d(q) && ggml_is_matrix(order) && order->type == GGML_TYPE_I32);
+    GGML_ASSERT(prefix_tiles >= 0 && keep > 0 && prefix_tiles + keep <= order->ne[1]);
+    struct ggml_tensor * out = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, q->ne[0], q->ne[2], q->ne[1]);
+    out->op     = GGML_OP_VSA;
+    out->src[0] = q;
+    out->src[1] = k;
+    out->src[2] = v;
+    out->src[3] = gate;
+    out->src[4] = order;
+    // One head of packed Q/K/V plus FP32 partial sums, reused across heads.
+    out->src[5] = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, (5 * q->ne[0] + 4) * ggml_nelements(order));
+    ggml_set_op_params_i32(out, 0, prefix_tiles);
+    ggml_set_op_params_i32(out, 1, keep);
+    return out;
 }
 
 struct ggml_tensor * ggml_qknorm_rope(

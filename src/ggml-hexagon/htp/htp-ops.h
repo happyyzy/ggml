@@ -114,6 +114,7 @@ enum htp_op_code {
     HTP_OP_GATED_RESIDUAL,
     HTP_OP_MUL_MAT_CONVROT,
     HTP_OP_MEAN,
+    HTP_OP_VSA,
 
     HTP_OP_INVALID
 };

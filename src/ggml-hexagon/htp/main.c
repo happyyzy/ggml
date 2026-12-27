@@ -842,6 +842,9 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_ROPE:
             return op_rope(octx);
 
+        case HTP_OP_VSA:
+            return op_vsa(octx);
+
         case HTP_OP_FLASH_ATTN_EXT:
             return op_flash_attn_ext(octx);
 
