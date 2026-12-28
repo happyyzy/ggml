@@ -16,12 +16,11 @@ struct modulation_context {
     uint32_t features;
     uint32_t tokens;
     uint32_t rows;
-    uint32_t split;
+    uint32_t sets;
     uint32_t block_rows;
     uint32_t row_bytes;
     uint32_t spad_size_per_thread;
-    bool has_second;
-    const float * params[4];
+    const float * params[HTP_OP_MAX_INPUTS - 1];
     uint8_t * src0_spad;
     uint8_t * src1_spad;
     uint8_t * dst_spad;
@@ -126,7 +125,9 @@ static void modulation_worker(unsigned int nth, unsigned int ith, void * data) {
         htp_trace_event_start(trace, HTP_TRACE_EVT_HVX_COMP, (uint16_t) row);
         for (uint32_t r = 0; r < count; ++r) {
             const uint32_t token = (row + r) % mctx->tokens;
-            const uint32_t set = mctx->has_second && token >= mctx->split ? 1u : 0u;
+            uint32_t set = 0;
+            while (set + 1 < mctx->sets && token >= (uint32_t) octx->op_params[set])
+                ++set;
             float * dst_row = (float *) (dst_tile + (size_t) r * mctx->row_bytes);
             const float * src0_row = (const float *) (src0_tile + (size_t) r * mctx->row_bytes);
             if (gated) {
@@ -162,73 +163,32 @@ int op_modulation(struct htp_ops_context * octx) {
     const bool gated = octx->op == HTP_OP_GATED_RESIDUAL;
     const struct htp_tensor * src0 = octx->src[0];
     const struct htp_tensor * src1 = octx->src[1];
-    const struct htp_tensor * param0 = octx->src[gated ? 2 : 1];
-    const struct htp_tensor * param1 = octx->src[gated ? 3 : 2];
-    const struct htp_tensor * param2 = gated ? NULL : octx->src[3];
-    const struct htp_tensor * param3 = gated ? NULL : octx->src[4];
     const struct htp_tensor * dst = octx->dst;
-
-    if (!src0 || !param0 || (!gated && !param1) || !dst ||
-        src0->type != HTP_TYPE_F32 || param0->type != HTP_TYPE_F32 ||
-        (!gated && param1->type != HTP_TYPE_F32) || dst->type != HTP_TYPE_F32 ||
-        !htp_tensor_is_contiguous(src0, sizeof(float)) ||
-        !htp_tensor_is_contiguous(dst, sizeof(float)) ||
-        !htp_tensor_is_contiguous(param0, sizeof(float)) ||
-        (!gated && !htp_tensor_is_contiguous(param1, sizeof(float))) ||
-        src0->ne[0] == 0 || src0->ne[0] % 32u != 0 ||
-        modulation_nelements(param0) != src0->ne[0] ||
-        (!gated && modulation_nelements(param1) != src0->ne[0])) {
+    const uint32_t first = gated ? 2 : 1;
+    const uint32_t stride = gated ? 1 : 2;
+    if (!src0 || !dst || src0->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32 || src0->ne[0] % 32u ||
+        !htp_tensor_is_contiguous(src0, sizeof(float)) || !htp_tensor_is_contiguous(dst, sizeof(float)) ||
+        (gated && (!src1 || src1->type != HTP_TYPE_F32 || !htp_tensor_is_contiguous(src1, sizeof(float))))) {
         return HTP_STATUS_NO_SUPPORT;
     }
     for (int i = 0; i < HTP_OP_MAX_DIMS; ++i) {
-        if (src0->ne[i] != dst->ne[i]) {
+        if (src0->ne[i] != dst->ne[i] || (gated && src1->ne[i] != src0->ne[i]))
             return HTP_STATUS_NO_SUPPORT;
-        }
     }
-
-    bool has_second = false;
-    if (gated) {
-        if (!src1 || src1->type != HTP_TYPE_F32 ||
-            !htp_tensor_is_contiguous(src1, sizeof(float))) {
+    uint32_t n_params = 0;
+    while (first + n_params < HTP_OP_MAX_INPUTS && octx->src[first + n_params]) {
+        const struct htp_tensor * param = octx->src[first + n_params++];
+        if (param->type != HTP_TYPE_F32 || !htp_tensor_is_contiguous(param, sizeof(float)) ||
+            modulation_nelements(param) != src0->ne[0])
             return HTP_STATUS_NO_SUPPORT;
-        }
-        for (int i = 0; i < HTP_OP_MAX_DIMS; ++i) {
-            if (src1->ne[i] != src0->ne[i]) {
-                return HTP_STATUS_NO_SUPPORT;
-            }
-        }
-        has_second = param1 != NULL;
-        if (has_second &&
-            (param1->type != HTP_TYPE_F32 ||
-             !htp_tensor_is_contiguous(param1, sizeof(float)) ||
-             modulation_nelements(param1) != src0->ne[0])) {
-            return HTP_STATUS_NO_SUPPORT;
-        }
-    } else {
-        if ((param2 == NULL) != (param3 == NULL)) {
-            return HTP_STATUS_NO_SUPPORT;
-        }
-        has_second = param2 != NULL;
-        if (has_second &&
-            (param2->type != HTP_TYPE_F32 || param3->type != HTP_TYPE_F32 ||
-             !htp_tensor_is_contiguous(param2, sizeof(float)) ||
-             !htp_tensor_is_contiguous(param3, sizeof(float)) ||
-             modulation_nelements(param2) != src0->ne[0] ||
-             modulation_nelements(param3) != src0->ne[0])) {
-            return HTP_STATUS_NO_SUPPORT;
-        }
     }
-
-    const uint32_t split = (uint32_t) octx->op_params[0];
-    if (split > src0->ne[1]) {
+    if (!n_params || n_params % stride)
         return HTP_STATUS_NO_SUPPORT;
-    }
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
         return HTP_STATUS_OK;
     }
 
     const uint32_t row_bytes = src0->ne[0] * sizeof(float);
-    const uint32_t n_params = gated ? (has_second ? 2u : 1u) : (has_second ? 4u : 2u);
     const uint32_t spad_count = gated ? 3u : 2u;
     const size_t param_bytes = (size_t) n_params * row_bytes;
     if (param_bytes >= octx->ctx->vtcm_size) {
@@ -246,19 +206,17 @@ int op_modulation(struct htp_ops_context * octx) {
         .features = src0->ne[0],
         .tokens = src0->ne[1],
         .rows = src0->ne[1] * src0->ne[2] * src0->ne[3],
-        .split = split,
+        .sets = n_params / stride,
         .block_rows = block_rows,
         .row_bytes = row_bytes,
         .spad_size_per_thread = 2u * block_rows * row_bytes,
-        .has_second = has_second,
     };
 
     uint8_t * cursor = octx->ctx->vtcm_base;
     dma_queue * queue = octx->ctx->dma[0];
-    const struct htp_tensor * tensors[4] = { param0, param1, param2, param3 };
     for (uint32_t i = 0; i < n_params; ++i) {
         mctx.params[i] = (const float *) cursor;
-        modulation_dma_push(queue, cursor, (const void *) tensors[i]->data, row_bytes, 1);
+        modulation_dma_push(queue, cursor, (const void *) octx->src[first + i]->data, row_bytes, 1);
         cursor += row_bytes;
     }
     dma_queue_flush(queue);

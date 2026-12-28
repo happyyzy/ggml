@@ -613,6 +613,8 @@ extern "C" {
         GGML_OP_CONV_2D_UPSCALE,
         GGML_OP_MUL_MAT_CONVROT,
         GGML_OP_VSA,
+        GGML_OP_CONV_1D_DIRECT,
+        GGML_OP_ANTIALIAS_SNAKE,
 
         GGML_OP_COUNT,
     };
@@ -1434,6 +1436,21 @@ extern "C" {
             int                   prefix_tiles,
             int                   keep);
 
+    // Apply per-head Q/K RMSNorm and split-half rotary embeddings while packing VSA tiles.
+    GGML_API struct ggml_tensor * ggml_vsa_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * order,
+            int                   prefix_tiles,
+            int                   keep,
+            struct ggml_tensor  * q_norm,
+            struct ggml_tensor  * k_norm,
+            struct ggml_tensor  * theta,
+            float                 eps);
+
     // Pass NULL for weight to apply only interleaved RoPE and the output transpose.
     GGML_API struct ggml_tensor * ggml_qknorm_rope(
             struct ggml_context * ctx,
@@ -1441,6 +1458,15 @@ extern "C" {
             struct ggml_tensor  * weight,
             struct ggml_tensor  * theta,
             float                 eps);
+
+    // Split-half mode rotates only the prefix covered by theta [2, 2, pairs, tokens].
+    GGML_API struct ggml_tensor * ggml_qknorm_rope_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * theta,
+            float                 eps,
+            bool                  interleaved);
 
     // group normalize along ne0*ne1*n_groups
     // used in stable-diffusion
@@ -1508,6 +1534,13 @@ extern "C" {
             struct ggml_tensor  * gate0,
             int64_t               split,
             struct ggml_tensor  * gate1);
+
+    // Append a token range to MODULATE or GATED_RESIDUAL. Pass NULL for shift on a gated residual.
+    GGML_API bool ggml_modulation_add_segment(
+            struct ggml_tensor * op,
+            int64_t              start,
+            struct ggml_tensor * scale_or_gate,
+            struct ggml_tensor * shift);
 
     // l2 normalize along rows
     // used in rwkv v7
@@ -1581,6 +1614,18 @@ extern "C" {
             struct ggml_tensor  * weight_scale,
             int32_t               group_size,
             struct ggml_tensor  * activation_tail);
+
+    // W8 ConvRot can store FP16 projections or apply SwiGLU to the two output halves.
+    GGML_API struct ggml_tensor * ggml_mul_mat_convrot_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * activation,
+            struct ggml_tensor  * weight_scale,
+            int32_t               group_size,
+            struct ggml_tensor  * activation_tail,
+            enum ggml_type        result_type,
+            bool                  swiglu,
+            struct ggml_tensor  * bias);
 
     GGML_API struct ggml_tensor * ggml_mul_mat_segmented(
             struct ggml_context * ctx,
@@ -2207,6 +2252,27 @@ extern "C" {
             int                   s0,  // stride
             int                   p0,  // padding
             int                   d0); // dilation
+
+    // Direct convolution of [time, channels], optionally transposed, with per-channel bias.
+    GGML_API struct ggml_tensor * ggml_conv_1d_direct(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * bias,
+            int                   stride,
+            int                   padding,
+            int                   dilation,
+            bool                  transpose);
+
+    // 2x band-limited upsampling, SnakeBeta with log-parameters, then 2x downsampling.
+    GGML_API struct ggml_tensor * ggml_antialias_snake(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * up,
+            struct ggml_tensor  * down,
+            float                 eps);
 
     // conv_1d with padding = half
     // alias for ggml_conv_1d(a, b, s, a->ne[0]/2, d)

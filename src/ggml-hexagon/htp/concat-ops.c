@@ -240,18 +240,27 @@ int op_concat(struct htp_ops_context * octx) {
     bool is_2d = dst->ne[2] == 1 && dst->ne[3] == 1;
 
     const uint32_t type_size = (dst->type == HTP_TYPE_F32 || dst->type == HTP_TYPE_I32) ? 4 : 2;
-    if (dim == 2 && octx->ctx->mdev.count <= 1 &&
+    // For dense inputs the concatenation is two strided copies. Use rows
+    // for tall matrices so the full tensor need not fit in a DMA descriptor.
+    const bool rows = dim == 1 && is_2d;
+    const size_t row_bytes = (size_t) dst->ne[0] * type_size;
+    const size_t stride = dim == 2 ? row_bytes * dst->ne[1] * dst->ne[2] : row_bytes;
+    if ((dim == 0 || rows || dim == 2) && stride < (1u << 24) && octx->ctx->mdev.count <= 1 &&
         htp_tensor_is_contiguous(src0, type_size) && htp_tensor_is_contiguous(src1, type_size) &&
-        htp_tensor_is_contiguous(dst, type_size) &&
-        dst->nb[3] < (1u << 24) && dst->ne[3] <= 65535) {
+        htp_tensor_is_contiguous(dst, type_size)) {
         if (!(octx->flags & HTP_OPFLAGS_SKIP_COMPUTE)) {
             dma_queue * dma = octx->ctx->dma[0];
             uint8_t * out = (uint8_t *) dst->data;
             for (int i = 0; i < 2; ++i) {
                 const struct htp_tensor * x = octx->src[i];
-                dma_queue_push(dma, dma_make_ptr(out, (const void *) x->data),
-                               dst->nb[3], x->nb[3], x->nb[3], dst->ne[3]);
-                out += x->nb[3];
+                const size_t width = dim == 2 ? row_bytes * x->ne[1] * x->ne[2] : (size_t) x->ne[0] * type_size;
+                const size_t height = dim == 0 ? (size_t) x->ne[1] * x->ne[2] * x->ne[3] : x->ne[rows ? 1 : 3];
+                for (size_t row = 0; row < height; row += 65535) {
+                    const dma_ptr chunk = dma_make_ptr(out + row * stride, (const uint8_t *) x->data + row * width);
+                    while (!dma_queue_push(dma, chunk, stride, width, width, hex_smin(height - row, 65535)))
+                        dma_queue_flush(dma);
+                }
+                out += rows ? width * height : width;
             }
             dma_queue_flush(dma);
         }

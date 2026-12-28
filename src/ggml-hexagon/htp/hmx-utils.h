@@ -219,4 +219,30 @@ static inline void hmx_interleave_cols_to_tiles(__fp16 * restrict tiles_out,
 #define HMX_CLRACC_F16() \
     "mxclracc.hf\n"
 
+// M time/spatial tiles, N channel tiles and K reduction tiles.
+struct hmx_f16_mm {
+    __fp16 *w, *a, *c, *unit;
+    unsigned m, k, n;
+};
+static inline void hmx_f16_mm_worker(void * data) {
+    const struct hmx_f16_mm * job = data;
+    asm volatile(HMX_SET_BIAS("%0")::"r"(job->unit));
+    for (unsigned i = 0; i < job->n; i++)
+        for (unsigned j = 0; j < job->m; j++) {
+            const __fp16 * w = job->w + i * job->k * HMX_FP16_TILE_N_ELMS;
+            const __fp16 * a = job->a + j * job->k * HMX_FP16_TILE_N_ELMS;
+            __fp16 * c = job->c + (i * job->m + j) * HMX_FP16_TILE_N_ELMS;
+            unsigned n = job->k;
+            while (n >= 32) {
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%0", "%1", "%2")::"r"(w), "r"(a), "r"(65535));
+                w += 32 * HMX_FP16_TILE_N_ELMS;
+                a += 32 * HMX_FP16_TILE_N_ELMS;
+                n -= 32;
+            }
+            if (n)
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%0", "%1", "%2")::"r"(w), "r"(a), "r"(n * 2048 - 1));
+            asm volatile(HMX_STORE_AFTER_F16("%0", "%1")::"r"(c), "r"(0) : "memory");
+        }
+}
+
 #endif // HMX_UTILS_H

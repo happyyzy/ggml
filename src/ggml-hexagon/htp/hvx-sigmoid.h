@@ -22,7 +22,7 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f32_v79(HVX_Vector v) {
     v = Q6_Vsf_vmpy_VsfVsf(v, Q6_V_vsplat_R(FAST_SIGMOID_LOG2F));
     v = Q6_Vsf_vmpy_VsfVsf(v, Q6_V_vsplat_R(FAST_SIGMOID_C3));
 
-    const HVX_Vector in_int = hvx_vec_truncate_f32(v);
+    const HVX_Vector in_int = Q6_Vw_equals_Vsf(v);
     const HVX_Vector x = Q6_Vsf_vsub_VsfVsf(v, Q6_Vsf_equals_Vw(in_int));
     const HVX_Vector xx = Q6_Vsf_vmpy_VsfVsf(x, x);
 

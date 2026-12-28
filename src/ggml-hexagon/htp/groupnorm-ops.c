@@ -11,88 +11,80 @@
 #include "hvx-utils.h"
 
 struct rms_norm_mul_silu_state {
-    const float * src;
+    HVX_Vector * tile;
+    HVX_Vector * inv_rms;
     const float * weight;
-    float * dst;
-    __fp16 * half;
-    bool half_input;
-    float * stats;
-    uint32_t spatial;
+    uint32_t stride;
     uint32_t channels;
-    uint32_t count;
+    uint32_t blocks;
     float epsilon;
+    bool half_input;
+    bool half_output;
 };
 
-static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void * data) {
-    const struct rms_norm_mul_silu_state * st = (const struct rms_norm_mul_silu_state *) data;
-    const uint32_t nvec = st->half ? (st->count + 63) / 64 : st->count / 32u;
-    const uint32_t step = st->half ? 2 : 1;
-    const uint32_t first = ((uint64_t) nvec * ith / nth) * step;
-    const uint32_t last = ((uint64_t) nvec * (ith + 1u) / nth) * step;
+// Keep even and odd FP16 lanes separate until packing the result.
+static inline HVX_VectorPair rms_norm_load(const HVX_Vector * x, bool half) {
+    return half ? hvx_vec_f16_to_f32_shuff(x[0]) : Q6_W_vcombine_VV(x[1], x[0]);
+}
+
+static void rms_norm_mul_silu_stats(unsigned int nth, unsigned int ith, void * data) {
+    const struct rms_norm_mul_silu_state * st = data;
     const HVX_Vector inv_channels = hvx_vec_splat_f32(1.0f / (float) st->channels);
     const HVX_Vector epsilon = hvx_vec_splat_f32(st->epsilon);
-    const HVX_Vector one = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector max_exp = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector min_exp = hvx_vec_splat_f32(-87.0f);
 
-    HVX_Vector * stats = (HVX_Vector *) st->stats;
-    for (uint32_t block = first; block < last; ++block) {
-        stats[block] = Q6_V_vzero();
-    }
-    for (uint32_t c = 0; c < st->channels; ++c) {
-        const float * src = st->src + (size_t) c * st->spatial;
-        if (st->half_input) {
-            for (uint32_t b = first; b < last; b += 2) {
-                size_t index = (size_t) c * st->spatial + b * 32;
-                HVX_VectorPair pair = hvx_vec_f16_to_f32(hvx_vmem(st->half + index));
-                hvx_vmem(st->dst + index) = Q6_V_lo_W(pair);
-                hvx_vmem(st->dst + index + 32) = Q6_V_hi_W(pair);
-            }
+    // Reduce 64 spatial positions at a time, keeping both sums in registers.
+    for (uint32_t b = ith; b < st->blocks; b += nth) {
+        const HVX_Vector * src = st->tile + b * (st->half_input ? 1 : 2);
+        HVX_Vector sum0 = Q6_V_vzero();
+        HVX_Vector sum1 = Q6_V_vzero();
+#pragma unroll(4)
+        for (uint32_t c = 0; c < st->channels; ++c) {
+            const HVX_VectorPair x = rms_norm_load(src + c * st->stride, st->half_input);
+            const HVX_Vector x0 = Q6_V_lo_W(x);
+            const HVX_Vector x1 = Q6_V_hi_W(x);
+            sum0 = hvx_vec_add_f32_f32(sum0, hvx_vec_mul_f32_f32(x0, x0));
+            sum1 = hvx_vec_add_f32_f32(sum1, hvx_vec_mul_f32_f32(x1, x1));
         }
-        for (uint32_t block = first; block < last; ++block) {
-            const HVX_Vector x = hvx_vmemu(src + (size_t) block * 32u);
-            stats[block] = hvx_vec_add_f32_f32(
-                stats[block], hvx_vec_mul_f32_f32(x, x));
-        }
+        st->inv_rms[2 * b]     = hvx_vec_rsqrt_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(sum0, inv_channels), epsilon));
+        st->inv_rms[2 * b + 1] = hvx_vec_rsqrt_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(sum1, inv_channels), epsilon));
     }
-    for (uint32_t block = first; block < last; ++block) {
-        stats[block] = hvx_vec_rsqrt_f32(hvx_vec_add_f32_f32(
-            hvx_vec_mul_f32_f32(stats[block], inv_channels), epsilon));
-    }
-    for (uint32_t c = 0; c < st->channels; ++c) {
-        const size_t channel_offset = (size_t) c * st->spatial;
+}
+
+static inline HVX_Vector rms_norm_silu(HVX_Vector x, HVX_Vector inv_rms, HVX_Vector scale) {
+    const HVX_Vector y = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, inv_rms), scale);
+    const HVX_Vector sigmoid = hvx_vec_fast_sigmoid_f32_guard(
+        y, hvx_vec_splat_f32(1.0f), hvx_vec_splat_f32(87.0f), hvx_vec_splat_f32(-87.0f));
+    return hvx_vec_mul_f32_f32(y, sigmoid);
+}
+
+static inline __attribute__((always_inline)) void rms_norm_mul_silu_apply(
+        const struct rms_norm_mul_silu_state * st, unsigned int nth, unsigned int ith, bool half_input, bool half_output) {
+    // Each worker owns complete channels, so FP32 to FP16 can compact each row in place.
+    for (uint32_t c = ith; c < st->channels; c += nth) {
+        HVX_Vector * row = st->tile + c * st->stride;
         const HVX_Vector scale = hvx_vec_splat_f32(st->weight[c]);
-        for (uint32_t block = first; block < last; block += step) {
-            const size_t index = channel_offset + (size_t) block * 32u;
-            HVX_Vector out[2];
-            for (uint32_t i = 0; i < step; ++i) {
-                HVX_Vector y = hvx_vec_mul_f32_f32(hvx_vmem(st->src + index + 32 * i), stats[block + i]);
-                y = hvx_vec_mul_f32_f32(y, scale);
-                out[i] = hvx_vec_mul_f32_f32(y, hvx_vec_fast_sigmoid_f32_guard(y, one, max_exp, min_exp));
-            }
-            if (st->half) {
-                hvx_vmem(st->half + index) = hvx_vec_f32_to_f16(out[0], out[1]);
+        for (uint32_t b = 0; b < st->blocks; ++b) {
+            const HVX_VectorPair x = rms_norm_load(row + b * (half_input ? 1 : 2), half_input);
+            const HVX_Vector y0 = rms_norm_silu(Q6_V_lo_W(x), st->inv_rms[2 * b], scale);
+            const HVX_Vector y1 = rms_norm_silu(Q6_V_hi_W(x), st->inv_rms[2 * b + 1], scale);
+            if (half_output) {
+                row[b] = half_input ? hvx_vec_f32_to_f16_shuff(y0, y1) : hvx_vec_f32_to_f16(y0, y1);
             } else {
-                hvx_vmem(st->dst + index) = out[0];
+                row[2 * b] = y0;
+                row[2 * b + 1] = y1;
             }
         }
     }
+}
 
-    if (ith == 0 && !st->half) {
-        const uint32_t first_tail = nvec * 32u;
-        for (uint32_t local = first_tail; local < st->count; ++local) {
-            float square = 0.0f;
-            for (uint32_t c = 0; c < st->channels; ++c) {
-                const float x = st->src[(size_t) c * st->spatial + local];
-                square += x * x;
-            }
-            const float inv_rms = 1.0f / sqrtf(square / st->channels + st->epsilon);
-            for (uint32_t c = 0; c < st->channels; ++c) {
-                const size_t index = (size_t) c * st->spatial + local;
-                const float y = st->src[index] * inv_rms * st->weight[c];
-                st->dst[index] = y / (1.0f + expf(-y));
-            }
-        }
+static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void * data) {
+    const struct rms_norm_mul_silu_state * st = data;
+    if (st->half_input) {
+        rms_norm_mul_silu_apply(st, nth, ith, true, true);
+    } else if (st->half_output) {
+        rms_norm_mul_silu_apply(st, nth, ith, false, true);
+    } else {
+        rms_norm_mul_silu_apply(st, nth, ith, false, false);
     }
 }
 
@@ -123,30 +115,27 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
     const uint32_t in_size = src->type == HTP_TYPE_F16 ? 2 : 4;
     if (in_size == 2 && !half)
         return HTP_STATUS_NO_SUPPORT;
-    const uint32_t chunk = ((octx->ctx->vtcm_size - 128u) / ((half ? 18u : 12u) * channels + 4u)) & ~63u;
+    const uint32_t chunk = (octx->ctx->vtcm_size / (3u * in_size * channels + sizeof(float))) & ~63u;
     if (chunk == 0) {
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
+    const uint32_t row_bytes = chunk * in_size;
+    const uint32_t tile_bytes = channels * row_bytes;
+    uint8_t * tiles = (uint8_t *) octx->ctx->vtcm_base;
     struct rms_norm_mul_silu_state state = {
+        .inv_rms = (HVX_Vector *) (tiles + 3u * tile_bytes),
         .weight = (const float *) weight->data,
+        .stride = row_bytes / sizeof(HVX_Vector),
         .channels = channels,
         .epsilon = epsilon,
+        .half_input = in_size == 2,
+        .half_output = half,
     };
     dma_queue * queue = octx->ctx->dma[0];
-    const uint32_t tile_stride = channels * chunk * (half ? 3 : 2) / 2;
-    float * tiles[3] = {
-        (float *) octx->ctx->vtcm_base,
-        (float *) octx->ctx->vtcm_base + tile_stride,
-        (float *) octx->ctx->vtcm_base + 2u * tile_stride,
-    };
-    float * stats = (float *) ((uintptr_t) (tiles[2] + tile_stride + 31u) & ~(uintptr_t) 127u);
     const uint32_t n_chunks = (full_spatial + chunk - 1u) / chunk;
-
-    const uint32_t input_offset = in_size == 2 ? channels * chunk : 0;
-    state.half_input = in_size == 2;
     const uint32_t first_count = hex_smin(chunk, full_spatial);
-    if (!dma_queue_push(queue, dma_make_ptr(tiles[0] + input_offset, (const void *) src->data), chunk * in_size,
+    if (!dma_queue_push(queue, dma_make_ptr(tiles, (const void *) src->data), row_bytes,
                         full_spatial * in_size, first_count * in_size, channels)) {
         return HTP_STATUS_INTERNAL_ERR;
     }
@@ -154,7 +143,7 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
     for (uint32_t index = 0; index < n_chunks; ++index) {
         const uint32_t offset = index * chunk;
         const uint32_t count = hex_smin(chunk, full_spatial - offset);
-        float * tile = tiles[index % 3u];
+        uint8_t * tile = tiles + (index % 3u) * tile_bytes;
         if (index >= 2u) {
             (void) dma_queue_pop(queue);
         }
@@ -164,27 +153,22 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
             const uint32_t next_offset = offset + chunk;
             const uint32_t next_count = hex_smin(chunk, full_spatial - next_offset);
             if (!dma_queue_push(queue,
-                                dma_make_ptr(tiles[(index + 1u) % 3u] + input_offset,
+                                dma_make_ptr(tiles + ((index + 1u) % 3u) * tile_bytes,
                                              (const uint8_t *) src->data + next_offset * in_size),
-                                chunk * in_size, full_spatial * in_size, next_count * in_size, channels)) {
+                                row_bytes, full_spatial * in_size, next_count * in_size, channels)) {
                 return HTP_STATUS_INTERNAL_ERR;
             }
         }
 
-        state.src = tile;
-        state.dst = tile;
-        state.half = half ? (__fp16 *) (tile + channels * chunk) : NULL;
-        state.stats = stats;
-        state.spatial = chunk;
-        state.count = count;
-        work_queue_run(octx->ctx->worker_pool, rms_norm_mul_silu_worker,
-                       &state, octx->n_threads);
+        state.tile = (HVX_Vector *) tile;
+        state.blocks = (count + 63u) / 64u;
+        work_queue_run(octx->ctx->worker_pool, rms_norm_mul_silu_stats, &state, octx->n_threads);
+        work_queue_run(octx->ctx->worker_pool, rms_norm_mul_silu_worker, &state, octx->n_threads);
         asm volatile("syncht" ::: "memory");
 
         if (!dma_queue_push(queue,
-                            dma_make_ptr((uint8_t *) dst->data + offset * out_size,
-                                         half ? (const void *) state.half : (const void *) tile),
-                            full_spatial * out_size, chunk * out_size, count * out_size, channels)) {
+                            dma_make_ptr((uint8_t *) dst->data + offset * out_size, tile),
+                            full_spatial * out_size, row_bytes, count * out_size, channels)) {
             return HTP_STATUS_INTERNAL_ERR;
         }
     }

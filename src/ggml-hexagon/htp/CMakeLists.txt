@@ -26,6 +26,7 @@ add_library(${HTP_LIB} SHARED
     matmul-ops.c
     flash-attn-ops.c
     vsa-ops.c
+    audio-ops.c
     gated-delta-net-ops.c
     binary-ops.c
     unary-ops.c

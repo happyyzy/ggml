@@ -265,41 +265,17 @@ static void wino_output(unsigned n, unsigned i, void * data) {
     }
     asm volatile("syncht" ::: "memory");
 }
-struct win_mm {
-    __fp16 *w, *a, *c, *unit;
-    unsigned m, k, n;
-};
-static void wino_mm(void * data) {
-    const struct win_mm * job = data;
-    asm volatile(HMX_SET_BIAS("%0")::"r"(job->unit));
-    for (unsigned i = 0; i < job->n; i++)
-        for (unsigned j = 0; j < job->m; j++) {
-            const __fp16 * w = job->w + i * job->k * TILE;
-            const __fp16 * a = job->a + j * job->k * TILE;
-            __fp16 * c = job->c + (i * job->m + j) * TILE;
-            unsigned n = job->k;
-            while (n >= 32) {
-                asm volatile(HMX_LOAD_MPY_DEEP_F16("%0", "%1", "%2")::"r"(w), "r"(a), "r"(65535));
-                w += 32 * TILE;
-                a += 32 * TILE;
-                n -= 32;
-            }
-            if (n)
-                asm volatile(HMX_LOAD_MPY_DEEP_F16("%0", "%1", "%2")::"r"(w), "r"(a), "r"(n * 2048 - 1));
-            asm volatile(HMX_STORE_AFTER_F16("%0", "%1")::"r"(c), "r"(0) : "memory");
-        }
-}
 static void wino_gemm(struct winograd * s, int nstep) {
     struct htp_context * ctx = s->op->ctx;
     dma_queue * dma = ctx->dma[0];
     hmx_queue_t hmx = ctx->hmx_queue;
-    struct win_mm jobs[2];
+    struct hmx_f16_mm jobs[2];
     unsigned m = s->tiles, k = s->icb * 3;
     __fp16 * base = (__fp16 *) ctx->vtcm_base;
     hmx_init_column_scales(base, Q6_V_vsplat_R(0x3c00));
     __fp16 * ptr = base + 1024;
     for (int i = 0; i < 2; i++) {
-        struct win_mm * job = &jobs[i];
+        struct hmx_f16_mm * job = &jobs[i];
         job->unit = base;
         job->m = m;
         job->k = k;
@@ -318,10 +294,10 @@ static void wino_gemm(struct winograd * s, int nstep) {
     for (unsigned i = 0; i < count; i++) {
         unsigned b = i / chunks;
         unsigned n = i % chunks * nstep;
-        struct win_mm * job = &jobs[i % 2];
-        struct win_mm * next = &jobs[1 - i % 2];
+        struct hmx_f16_mm * job = &jobs[i % 2];
+        struct hmx_f16_mm * next = &jobs[1 - i % 2];
         job->n = hex_smin(nstep, s->ocb - n);
-        hmx_queue_push(hmx, hmx_queue_make_desc(wino_mm, job));
+        hmx_queue_push(hmx, hmx_queue_make_desc(hmx_f16_mm_worker, job));
         if (i + 1 < count) {
             if (n + nstep < s->ocb)
                 next->a = job->a;

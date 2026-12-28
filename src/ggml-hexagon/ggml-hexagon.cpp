@@ -5560,7 +5560,10 @@ static bool ggml_hexagon_supported_get_rows(const struct ggml_hexagon_session * 
         return false;
     }
 
-    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_Q8_0) {
+    // BF16 embedding weights are converted to FP16 by the Hexagon buffer setter.
+    const auto type = src0->op == GGML_OP_NONE && !(src0->flags & GGML_TENSOR_FLAG_INPUT)
+                          ? ggml_hexagon_hmx_weight_storage_type(src0->type) : src0->type;
+    if (type != GGML_TYPE_F32 && type != GGML_TYPE_F16 && type != GGML_TYPE_Q8_0) {
         return false;
     }
 
@@ -6080,9 +6083,10 @@ static bool ggml_hexagon_supported_qknorm_rope(const struct ggml_tensor * op) {
     if (weight && (weight->type != GGML_TYPE_F32 || ggml_nelements(weight) != head_dim || !ggml_is_contiguous(weight))) {
         return false;
     }
+    const bool neox = ggml_get_op_params_i32(op, 1) == GGML_ROPE_TYPE_NEOX;
     return head_dim > 0 && head_dim <= 256 && head_dim % 64 == 0 &&
            src->ne[1] > 0 && src->ne[2] > 0 && src->ne[3] > 0 &&
-           ggml_nelements(theta) >= src->ne[2] * 2 * head_dim &&
+           (neox ? theta->ne[2] % 8 == 0 : ggml_nelements(theta) >= src->ne[2] * 2 * head_dim) &&
            src->nb[0] == sizeof(float) &&
            src->nb[1] % sizeof(float) == 0 &&
            src->nb[2] % sizeof(float) == 0 &&
@@ -6202,45 +6206,17 @@ static bool ggml_hexagon_supported_tri(const struct ggml_hexagon_session * sess,
 static bool ggml_hexagon_supported_modulation(const struct ggml_tensor * op) {
     const bool gated = op->op == GGML_OP_GATED_RESIDUAL;
     const ggml_tensor * src0 = op->src[0];
-    const ggml_tensor * src1 = op->src[1];
-    const ggml_tensor * param0 = op->src[gated ? 2 : 1];
-    const ggml_tensor * param1 = op->src[gated ? 3 : 2];
-
-    if (!src0 || !param0 || (!gated && !param1) ||
-        src0->type != GGML_TYPE_F32 || param0->type != GGML_TYPE_F32 ||
-        (!gated && param1->type != GGML_TYPE_F32) || op->type != GGML_TYPE_F32 ||
-        src0->ne[0] % 32 != 0 || !ggml_is_contiguous(src0) || !ggml_is_contiguous(op) ||
-        !ggml_is_contiguous(param0) || (!gated && !ggml_is_contiguous(param1)) ||
-        ggml_nelements(param0) != src0->ne[0] ||
-        (!gated && ggml_nelements(param1) != src0->ne[0]) ||
-        !ggml_are_same_shape(src0, op)) {
+    if (src0->type != GGML_TYPE_F32 || src0->ne[0] % 32 || !ggml_is_contiguous(src0) ||
+        op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || !ggml_are_same_shape(src0, op)) {
         return false;
     }
-
-    const int32_t split = ggml_get_op_params_i32(op, 0);
-    if (split < 0 || split > src0->ne[1]) {
+    if (gated && (op->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[1]) ||
+                  !ggml_are_same_shape(src0, op->src[1]))) {
         return false;
     }
-
-    if (gated) {
-        if (!src1 || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
-            !ggml_are_same_shape(src0, src1)) {
-            return false;
-        }
-        if (param1 && (param1->type != GGML_TYPE_F32 || !ggml_is_contiguous(param1) ||
-                       ggml_nelements(param1) != src0->ne[0])) {
-            return false;
-        }
-    } else {
-        const ggml_tensor * scale1 = op->src[3];
-        const ggml_tensor * shift1 = op->src[4];
-        if ((scale1 == nullptr) != (shift1 == nullptr)) {
-            return false;
-        }
-        if (scale1 && (scale1->type != GGML_TYPE_F32 || shift1->type != GGML_TYPE_F32 ||
-                       !ggml_is_contiguous(scale1) || !ggml_is_contiguous(shift1) ||
-                       ggml_nelements(scale1) != src0->ne[0] ||
-                       ggml_nelements(shift1) != src0->ne[0])) {
+    for (int i = gated ? 2 : 1; i < GGML_MAX_SRC && op->src[i]; ++i) {
+        const ggml_tensor * param = op->src[i];
+        if (param->type != GGML_TYPE_F32 || !ggml_is_contiguous(param) || ggml_nelements(param) != src0->ne[0]) {
             return false;
         }
     }
@@ -6260,6 +6236,8 @@ static void ggml_backend_hexagon_free(ggml_backend_t backend) {
 
 static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
     switch (t->op) {
+        case GGML_OP_CONV_1D_DIRECT:  return HTP_OP_CONV_1D_DIRECT;
+        case GGML_OP_ANTIALIAS_SNAKE: return HTP_OP_ANTIALIAS_SNAKE;
         case GGML_OP_VSA:             return HTP_OP_VSA;
         case GGML_OP_FLASH_ATTN_EXT:  return HTP_OP_FLASH_ATTN_EXT;
         case GGML_OP_MUL_MAT:         return HTP_OP_MUL_MAT;
@@ -6285,6 +6263,8 @@ static htp_op_code op_remap_to_htp(const ggml_tensor * t) {
         case GGML_OP_SCALE:           return HTP_OP_SCALE;
         case GGML_OP_CLAMP:           return HTP_OP_CLAMP;
         case GGML_OP_LEAKY_RELU:      return HTP_OP_LEAKY_RELU;
+        case GGML_OP_SIN:             return HTP_OP_SIN;
+        case GGML_OP_COS:             return HTP_OP_COS;
         case GGML_OP_SQR:             return HTP_OP_SQR;
         case GGML_OP_SQRT:            return HTP_OP_SQRT;
         case GGML_OP_LOG:             return HTP_OP_UNARY_LOG;
@@ -6529,6 +6509,7 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
                     (struct htp_mm_kernel_params *)node.kernel_params
                 );
             } else if (node.opcode == HTP_OP_MUL_MAT_CONVROT && ggml_get_op_params_i32(n, 1) == 8 &&
+                       !ggml_get_op_params_i32(n, 2) && !n->src[4] &&
                        ggml_hexagon_is_fusion_enabled(GGML_HEXAGON_FUSE_MUL_MAT_ADD) &&
                        ggml_can_fuse(graph, i, { GGML_OP_MUL_MAT_CONVROT, GGML_OP_ADD })) {
                 ggml_tensor * add  = graph->nodes[i + 1];
@@ -7333,8 +7314,10 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             const int group = ggml_get_op_params_i32(op, 0);
             supp = sess->n_hmx != 0 && ggml_hexagon_is_convrot_weight(op->src[0]) &&
                    (group == 4 || group == 16 || group == 64 || group == 256) &&
+                   (!ggml_get_op_params_i32(op, 2) || op->ne[0] % 64 == 0) &&
                    ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op->src[2]) &&
-                   (!op->src[3] || ggml_is_contiguous(op->src[3]));
+                   (!op->src[3] || ggml_is_contiguous(op->src[3])) &&
+                   (!op->src[4] || ggml_is_contiguous(op->src[4]));
             break;
         }
 
@@ -7363,6 +7346,8 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             supp = ggml_hexagon_supported_unary(sess, op);
             break;
 
+        case GGML_OP_SIN:
+        case GGML_OP_COS:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
@@ -7416,11 +7401,39 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
             supp = ggml_hexagon_supported_rope(sess, op);
             break;
 
+        case GGML_OP_CONV_1D_DIRECT: {
+            const ggml_tensor * w = op->src[0];
+            const ggml_tensor * x = op->src[1];
+            const ggml_tensor * b = op->src[2];
+            const int stride = ggml_get_op_params_i32(op, 0);
+            const int pad = ggml_get_op_params_i32(op, 1);
+            const int dil = ggml_get_op_params_i32(op, 2);
+            const bool transposed = ggml_get_op_params_i32(op, 3);
+            supp = sess->n_hmx && x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(x) && ggml_is_contiguous(w) && ggml_is_contiguous(op) &&
+                   (!b || (b->type == GGML_TYPE_F32 && ggml_is_contiguous(b))) &&
+                   x->ne[1] % 2 == 0 && pad < 32 && (w->ne[0] - 1) * dil - pad < 32 &&
+                   op->ne[0] == x->ne[0] * stride && (transposed ? dil == 1 && op->ne[1] % 2 == 0 : stride == 1);
+            break;
+        }
+        case GGML_OP_ANTIALIAS_SNAKE:
+            supp = ggml_nelements(op->src[3]) == 12 && ggml_nelements(op->src[4]) == 12;
+            for (int i = 0; i < 5 && supp; ++i) {
+                supp = op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]);
+            }
+            break;
         case GGML_OP_VSA:
             supp = sess->n_hmx && op->src[0]->ne[0] == 128 && op->src[4]->ne[0] == 64 &&
                    ggml_is_contiguous(op->src[4]) && op->src[4]->ne[1] <= 1024 && sess->vtcm_size >= 8 * 1024 * 1024;
             for (int i = 0; i < 4 && supp; ++i) {
-                supp = op->src[i]->type == GGML_TYPE_F32 && op->src[i]->nb[0] == sizeof(float);
+                const auto * x = op->src[i];
+                supp = (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_F16) && x->nb[0] == ggml_element_size(x);
+            }
+            if (supp && op->src[8]) {
+                supp = op->src[8]->ne[2] % 8 == 0;
+                for (int i = 6; i <= 8 && supp; ++i) {
+                    supp = op->src[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[i]);
+                }
             }
             break;
         case GGML_OP_FLASH_ATTN_EXT:

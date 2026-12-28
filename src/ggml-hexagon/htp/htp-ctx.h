@@ -163,6 +163,8 @@ int op_softmax(struct htp_ops_context * octx);
 int op_add_id(struct htp_ops_context * octx);
 int op_rope(struct htp_ops_context * octx);
 int op_vsa(struct htp_ops_context * octx);
+int op_conv_1d_direct(struct htp_ops_context * octx);
+int op_antialias_snake(struct htp_ops_context * octx);
 int op_flash_attn_ext(struct htp_ops_context * octx);
 int op_set_rows(struct htp_ops_context * octx);
 int op_get_rows(struct htp_ops_context * octx);

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "hmx-w4a8-activation.h"
+#include "hvx-sigmoid.h"
 
 enum {
     TILE_ROWS   = 64,
@@ -19,14 +20,17 @@ struct w8a8_panel {
     const uint8_t* b;
     uint8_t* digits;
     const uint32_t* bias;
-    float* dst;
+    uint8_t* dst;
     const float* scales;
     uint32_t mt;
     uint32_t rows;
     uint32_t nt;
     uint32_t output_nt;
     uint32_t k;
-    uint32_t ld;
+    uint32_t stride;
+    uint32_t col;
+    bool half;
+    bool swiglu;
     const float* row_scales;
     const int32_t* correction;
     const float* output_bias;
@@ -89,20 +93,8 @@ static void multiply_panel(void* arg) {
     (void)*(volatile uint8_t*)(p->digits + last - 1);
 }
 
-static inline void store_scaled(float* dst, HVX_Vector value, HVX_Vector scale, HVX_Vector row_scale,
-                                HVX_Vector correction, const float* bias) {
-    value = Q6_Vw_vadd_VwVw(value, correction);
-    scale = hvx_vec_mul_f32_f32(scale, row_scale);
-    HVX_Vector result = hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
-    if (bias) {
-        result = hvx_vec_add_f32_f32(result, hvx_vmemu(bias));
-    }
-    asm volatile("vmem(%0+#0):nt = %1" ::"r"(dst), "v"(result)
-                 : "memory");
-}
-
-static void write_panel(unsigned int nth, unsigned int ith, void* arg) {
-    const struct w8a8_panel* p = arg;
+static inline __attribute__((always_inline)) void write_panel_impl(unsigned int nth, unsigned int ith,
+                                                                  const struct w8a8_panel* p, bool half, bool swiglu) {
     const size_t tile_bytes    = 4 * SLICE_BYTES;
     const uint32_t rows        = (p->rows + 3) / 4;
     const uint32_t cols        = p->nt * 2;
@@ -115,8 +107,14 @@ static void write_panel(unsigned int nth, unsigned int ith, void* arg) {
         for (unsigned i = 0; i < 4; ++i) {
             row_scale[i] = hvx_vec_splat_f32(p->row_scales[r * 4 + i]);
         }
+        HVX_Vector even[4];
         for (uint32_t c = 0; c < cols; ++c) {
-            const uint8_t* v            = tile + (c / 2) * tile_bytes + (c % 2) * SLICE_BYTES / 2;
+            // Visit matching gate/up vectors together, keeping the intermediate in HVX.
+            const bool up              = swiglu && (c & 1);
+            const uint32_t lane        = swiglu ? c / 2 : c;
+            const uint32_t index       = up ? lane + cols / 2 : lane;
+            const uint32_t offset      = lane * 32 + (up ? p->stride / sizeof(float) : 0);
+            const uint8_t* v            = tile + (index / 2) * tile_bytes + (index % 2) * SLICE_BYTES / 2;
             const HVX_Vector lo         = *(const HVX_Vector*)v;
             const HVX_Vector mid        = *(const HVX_Vector*)(v + SLICE_BYTES);
             const HVX_Vector hi         = *(const HVX_Vector*)(v + 2 * SLICE_BYTES);
@@ -125,21 +123,51 @@ static void write_panel(unsigned int nth, unsigned int ith, void* arg) {
             const HVX_VectorPair y      = Q6_W_vshuff_VVR(top, hi, -1);
             const HVX_VectorPair uv     = Q6_W_vshuff_VVR(Q6_V_lo_W(y), Q6_V_lo_W(x), -2);
             const HVX_VectorPair zw     = Q6_W_vshuff_VVR(Q6_V_hi_W(y), Q6_V_hi_W(x), -2);
-            const HVX_Vector scale      = *(const HVX_Vector*)(p->scales + c * 32);
-            const HVX_Vector correction = *(const HVX_Vector*)(p->correction + c * 32);
-            const float* bias           = p->output_bias ? p->output_bias + c * 32 : NULL;
-            float* dst                  = p->dst + (size_t)r * 4 * p->ld + c * 32;
-            store_scaled(dst, Q6_V_lo_W(uv), scale, row_scale[0], correction, bias);
-            if (remaining > 1) {
-                store_scaled(dst + p->ld, Q6_V_hi_W(uv), scale, row_scale[1], correction, bias);
-            }
-            if (remaining > 2) {
-                store_scaled(dst + 2 * p->ld, Q6_V_lo_W(zw), scale, row_scale[2], correction, bias);
-            }
-            if (remaining > 3) {
-                store_scaled(dst + 3 * p->ld, Q6_V_hi_W(zw), scale, row_scale[3], correction, bias);
+            const HVX_Vector scale      = *(const HVX_Vector*)(p->scales + offset);
+            const HVX_Vector correction = *(const HVX_Vector*)(p->correction + offset);
+            const float* bias           = p->output_bias ? p->output_bias + offset : NULL;
+            const HVX_Vector values[4] = {Q6_V_lo_W(uv), Q6_V_hi_W(uv), Q6_V_lo_W(zw), Q6_V_hi_W(zw)};
+            const uint32_t col = p->col + lane * 32;
+#pragma unroll
+            for (uint32_t d = 0; d < 4; ++d) {
+                if (d >= remaining) break;
+                uint8_t* row = p->dst + (size_t)(4 * r + d) * p->stride;
+                HVX_Vector x = Q6_Vsf_equals_Vw(Q6_Vw_vadd_VwVw(values[d], correction));
+                x = hvx_vec_mul_f32_f32(x, hvx_vec_mul_f32_f32(scale, row_scale[d]));
+                if (bias) x = hvx_vec_add_f32_f32(x, hvx_vmemu(bias));
+
+                if (half) {
+                    if (!(c & 1)) {
+                        even[d] = x;
+                    } else {
+                        HVX_Vector y = hvx_vec_f32_to_f16(even[d], x);
+                        asm volatile("vmem(%0+#0):nt = %1" ::"r"((__fp16*)row + col - 32), "v"(y) : "memory");
+                    }
+                } else if (swiglu) {
+                    if (!(c & 1)) {
+                        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(
+                            x, hvx_vec_splat_f32(1.f), hvx_vec_splat_f32(87.f), hvx_vec_splat_f32(-87.f));
+                        even[d] = hvx_vec_mul_f32_f32(x, sig);
+                    } else {
+                        HVX_Vector y = hvx_vec_mul_f32_f32(x, even[d]);
+                        asm volatile("vmem(%0+#0):nt = %1" ::"r"((float*)row + col), "v"(y) : "memory");
+                    }
+                } else {
+                    asm volatile("vmem(%0+#0):nt = %1" ::"r"((float*)row + col), "v"(x) : "memory");
+                }
             }
         }
+    }
+}
+
+static void write_panel(unsigned int nth, unsigned int ith, void* arg) {
+    const struct w8a8_panel* p = arg;
+    if (p->half) {
+        write_panel_impl(nth, ith, p, true, false);
+    } else if (p->swiglu) {
+        write_panel_impl(nth, ith, p, false, true);
+    } else {
+        write_panel_impl(nth, ith, p, false, false);
     }
 }
 
@@ -154,7 +182,7 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     if (!ctx->hmx_queue || !(w->flags & HTP_TENSOR_REPACK)) {
         return HTP_STATUS_NO_SUPPORT;
     }
-    float* dst                   = htp_tensor_data(octx->dst);
+    uint8_t* dst                 = htp_tensor_data(octx->dst);
     const float* activation      = htp_tensor_data(x);
     const float* activation_tail = tail ? htp_tensor_data(tail) : NULL;
     const uint8_t* b             = htp_tensor_data(w);
@@ -176,8 +204,11 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     const size_t fixed            = hex_align_up(4 * BIAS_BYTES + matrix_scales + sizeof(int32_t) * n, 2048);
     const uint32_t mt             = (m + 63) / 64;
     const uint32_t nt             = n / 64;
+    const bool swiglu             = octx->op_params[2] != 0;
     uint32_t nb                   = 3;
-    if (k <= 4096 && n >= 12288) {
+    if (swiglu) {
+        nb = nt % 4 == 0 ? 4 : 2;
+    } else if (octx->dst->type == HTP_TYPE_F16 || (k <= 4096 && n >= 12288)) {
         nb = 4;
     } else if (k <= 4096 && n >= 8192) {
         nb = 8;
@@ -186,15 +217,16 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     } else if (k >= 6144 && k < 12288) {
         nb = 2;
     }
-    const uint32_t write_workers = n >= 12288 ? hex_smin(ctx->n_threads, 4) : ctx->n_threads;
+    const bool plain_f32         = !swiglu && octx->dst->type == HTP_TYPE_F32;
+    const uint32_t write_workers = plain_f32 && n >= 12288 ? hex_smin(ctx->n_threads, 4) : ctx->n_threads;
     if (nb > nt)
         nb = nt;
     const bool batch_weights    = k <= 4096 && (n <= 8192 || n >= 12288);
     const uint32_t weight_batch = batch_weights ? nb : (k >= 8192 ? 1 : 2);
-    uint32_t wb                 = hex_smin(nb, weight_batch);
-    while (nb > 1 && fixed + a_bytes_per_tile + 2 * nb * tile_bytes + 2 * wb * b_stride > ctx->vtcm_size) {
+    uint32_t wb                 = swiglu ? nb / 2 : hex_smin(nb, weight_batch);
+    while (nb > (swiglu ? 2 : 1) && fixed + a_bytes_per_tile + 2 * nb * tile_bytes + 2 * wb * b_stride > ctx->vtcm_size) {
         nb /= 2;
-        wb = hex_smin(nb, weight_batch);
+        wb = swiglu ? nb / 2 : hex_smin(nb, weight_batch);
     }
     const size_t overhead       = fixed + 2 * wb * b_stride;
     const size_t row_tile_bytes = a_bytes_per_tile + 2 * nb * tile_bytes;
@@ -282,21 +314,25 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
         for (uint32_t j = 0; j < nt; j += nb, output_slot ^= 1) {
             const uint32_t width     = hex_smin(nb, nt - j);
             const uint32_t chunks    = (width + wb - 1) / wb;
+            const uint32_t col       = (swiglu ? j / 2 : j) * TILE_COLS;
             struct w8a8_panel output = {
                 .a          = a_buf,
                 .digits     = out_buf[output_slot],
                 .bias       = bias,
-                .dst        = dst + (size_t)i * TILE_ROWS * n + j * TILE_COLS,
-                .scales     = scales + j * TILE_COLS,
+                .dst        = dst + (size_t)i * TILE_ROWS * octx->dst->nb[1],
+                .scales     = scales + col,
                 .row_scales = row_scales,
-                .correction = col_correction + j * TILE_COLS,
-                .output_bias = output_bias ? output_bias + j * TILE_COLS : NULL,
+                .correction = col_correction + col,
+                .output_bias = output_bias ? output_bias + col : NULL,
                 .mt         = im,
                 .rows       = rows,
                 .nt         = width,
                 .output_nt  = width,
                 .k          = k,
-                .ld         = n,
+                .stride     = octx->dst->nb[1],
+                .col        = col,
+                .half       = octx->dst->type == HTP_TYPE_F16,
+                .swiglu     = swiglu,
             };
             for (uint32_t wj = 0, part = 0; wj < width; wj += wb, ++part, weight_slot ^= 1) {
                 struct w8a8_panel job = output;
@@ -307,7 +343,9 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
                 const uint32_t next = j + wj + job.nt;
                 if (next < nt) {
                     const uint32_t end = hex_smin(nt, (next / nb + 1) * nb);
-                    dma_queue_push_single_1d(dma, dma_make_ptr(b_buf[weight_slot ^ 1], b + next * b_stride),
+                    // Fetch the matching up projection from the second half of the weight.
+                    const uint32_t tile = swiglu ? next / nb * wb + (next % nb ? nt / 2 : 0) : next;
+                    dma_queue_push_single_1d(dma, dma_make_ptr(b_buf[weight_slot ^ 1], b + tile * b_stride),
                                              hex_smin(wb, end - next) * b_stride);
                 }
                 if (j) {
@@ -316,7 +354,7 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
                     if (end > first) {
                         struct w8a8_panel slice = previous;
                         slice.digits += first * previous.nt * tile_bytes;
-                        slice.dst += (size_t)first * TILE_ROWS * n;
+                        slice.dst += (size_t)first * TILE_ROWS * slice.stride;
                         slice.row_scales += first * TILE_ROWS;
                         slice.rows = hex_smin(rows - first * TILE_ROWS, (end - first) * TILE_ROWS);
                         work_queue_run(ctx->work_queue, write_panel, &slice, write_workers);

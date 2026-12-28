@@ -115,6 +115,10 @@ enum htp_op_code {
     HTP_OP_MUL_MAT_CONVROT,
     HTP_OP_MEAN,
     HTP_OP_VSA,
+    HTP_OP_CONV_1D_DIRECT,
+    HTP_OP_ANTIALIAS_SNAKE,
+    HTP_OP_SIN,
+    HTP_OP_COS,
 
     HTP_OP_INVALID
 };

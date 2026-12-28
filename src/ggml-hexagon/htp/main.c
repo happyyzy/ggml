@@ -815,6 +815,8 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_SCALE:
         case HTP_OP_CLAMP:
         case HTP_OP_LEAKY_RELU:
+        case HTP_OP_SIN:
+        case HTP_OP_COS:
         case HTP_OP_SQR:
         case HTP_OP_SQRT:
         case HTP_OP_UNARY_SOFTPLUS:
@@ -842,6 +844,10 @@ static int execute_op(struct htp_ops_context * octx) {
         case HTP_OP_ROPE:
             return op_rope(octx);
 
+        case HTP_OP_CONV_1D_DIRECT:
+            return op_conv_1d_direct(octx);
+        case HTP_OP_ANTIALIAS_SNAKE:
+            return op_antialias_snake(octx);
         case HTP_OP_VSA:
             return op_vsa(octx);
 

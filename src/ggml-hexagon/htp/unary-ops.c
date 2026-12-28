@@ -11,6 +11,7 @@
 #include "hex-dma.h"
 #include "hex-fastdiv.h"
 #include "hvx-exp.h"
+#include "hvx-sin-cos.h"
 #include "hvx-sigmoid.h"
 #include "hvx-utils.h"
 #include "unary-ops.h"
@@ -220,6 +221,16 @@ static void norm_f32(const float * restrict src,
         uint8_t * restrict dst_local       = (uint8_t *)dst + (ir * dst_row_size_aligned);
 
         hvx_fast_norm_f32((const uint8_t *) src_local, (uint8_t *) dst_local, ne0, epsilon);
+    }
+}
+
+// Input and output rows are both vector-padded in VTCM.
+static inline void sincos_f32(const void * src, void * dst, size_t size, bool sine) {
+    const HVX_Vector * x = src;
+    HVX_Vector * y = dst;
+    for (size_t i = 0; i < size; i += VLEN) {
+        HVX_Vector v = *x++;
+        *y++ = sine ? hvx_vec_sin_f32(v) : hvx_vec_cos_f32(v);
     }
 }
 
@@ -806,6 +817,8 @@ DEFINE_UNARY_TASK(rms_norm_mul,   true,  false, rms_norm_mul_f32(src0_vtcm, uctx
 DEFINE_UNARY_TASK(scale,          false, false, scale_f32(src0_vtcm, dst_vtcm, block_size, uctx))
 DEFINE_UNARY_TASK(clamp,          false, false, clamp_f32(src0_vtcm, dst_vtcm, block_size, uctx))
 DEFINE_UNARY_TASK(leaky_relu,     false, false, leaky_relu_f32(src0_vtcm, dst_vtcm, block_size, uctx))
+DEFINE_UNARY_TASK(sin,            false, false, sincos_f32(src0_vtcm, dst_vtcm, block_size * uctx->src0_row_size_aligned, true))
+DEFINE_UNARY_TASK(cos,            false, false, sincos_f32(src0_vtcm, dst_vtcm, block_size * uctx->src0_row_size_aligned, false))
 DEFINE_UNARY_TASK(sqr,            false, false, sqr_f32(src0_vtcm, dst_vtcm, block_size, uctx))
 DEFINE_UNARY_TASK(sqrt,           false, false, sqrt_f32(src0_vtcm, dst_vtcm, block_size, uctx))
 DEFINE_UNARY_TASK(unary_neg,      false, false, neg_f32(src0_vtcm, dst_vtcm, block_size, uctx))
@@ -1077,6 +1090,8 @@ static inline void tri_apply_tile_f32(const uint8_t * restrict src, uint8_t * re
 DEFINE_UNARY_TILED_TASK(scale,          false, tile_scale_f32(dst_vtcm, src_vtcm, tw, op_params))
 DEFINE_UNARY_TILED_TASK(clamp,          false, tile_clamp_f32(dst_vtcm, src_vtcm, tw, op_params))
 DEFINE_UNARY_TILED_TASK(leaky_relu,     false, tile_leaky_relu_f32(dst_vtcm, src_vtcm, tw, op_params))
+DEFINE_UNARY_TILED_TASK(sin,            false, sincos_f32(src_vtcm, dst_vtcm, tw * sizeof(float), true))
+DEFINE_UNARY_TILED_TASK(cos,            false, sincos_f32(src_vtcm, dst_vtcm, tw * sizeof(float), false))
 DEFINE_UNARY_TILED_TASK(sqr,            false, hvx_sqr_f32_aa(dst_vtcm, src_vtcm, tw))
 DEFINE_UNARY_TILED_TASK(sqrt,           false, hvx_sqrt_f32_aa(dst_vtcm, src_vtcm, tw))
 DEFINE_UNARY_TILED_TASK(unary_neg,      false, hvx_scale_f32_aa(dst_vtcm, src_vtcm, tw, -1.0f))
@@ -1108,6 +1123,8 @@ static int execute_op_unary(struct htp_ops_context * octx) {
         case HTP_OP_SCALE:           op_type = is_f16 ? "scale-f16"    : "scale-f32";        break;
         case HTP_OP_CLAMP:           op_type = is_f16 ? "clamp-f16"    : "clamp-f32";        break;
         case HTP_OP_LEAKY_RELU:      op_type = "leaky-relu-f32";                             break;
+        case HTP_OP_SIN:             op_type = "sin-f32";                                     break;
+        case HTP_OP_COS:             op_type = "cos-f32";                                     break;
         case HTP_OP_SQR:             op_type = is_f16 ? "sqr-f16"      : "sqr-f32";          break;
         case HTP_OP_SQRT:            op_type = is_f16 ? "sqrt-f16"     : "sqrt-f32";         break;
         case HTP_OP_UNARY_NEG:       op_type = "neg-f32";                                    break;
@@ -1254,6 +1271,8 @@ static int execute_op_unary(struct htp_ops_context * octx) {
                 case HTP_OP_SCALE:           task_func = unary_task_f32_tiled_scale;          break;
                 case HTP_OP_CLAMP:           task_func = unary_task_f32_tiled_clamp;          break;
                 case HTP_OP_LEAKY_RELU:      task_func = unary_task_f32_tiled_leaky_relu;     break;
+                case HTP_OP_SIN:             task_func = unary_task_f32_tiled_sin;          break;
+                case HTP_OP_COS:             task_func = unary_task_f32_tiled_cos;          break;
                 case HTP_OP_SQR:             task_func = unary_task_f32_tiled_sqr;            break;
                 case HTP_OP_SQRT:            task_func = unary_task_f32_tiled_sqrt;           break;
                 case HTP_OP_UNARY_NEG:       task_func = unary_task_f32_tiled_unary_neg;      break;
@@ -1290,6 +1309,8 @@ static int execute_op_unary(struct htp_ops_context * octx) {
                 case HTP_OP_SCALE:           task_func = unary_task_f32_scale;                break;
                 case HTP_OP_CLAMP:           task_func = unary_task_f32_clamp;                break;
                 case HTP_OP_LEAKY_RELU:      task_func = unary_task_f32_leaky_relu;           break;
+                case HTP_OP_SIN:             task_func = unary_task_f32_sin;                break;
+                case HTP_OP_COS:             task_func = unary_task_f32_cos;                break;
                 case HTP_OP_SQR:             task_func = unary_task_f32_sqr;                  break;
                 case HTP_OP_SQRT:            task_func = unary_task_f32_sqrt;                 break;
                 case HTP_OP_UNARY_NEG:       task_func = unary_task_f32_unary_neg;            break;

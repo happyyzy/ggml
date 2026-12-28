@@ -1119,9 +1119,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CONV_2D_UPSCALE",
     "MUL_MAT_CONVROT",
     "VSA",
+    "CONV_1D_DIRECT",
+    "ANTIALIAS_SNAKE",
 };
 
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1246,9 +1248,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "conv2d(upscale(x))",
     "convrot(x)*w*s",
     "vsa(q,k,v,gate,order)",
+    "conv_1d_direct(w,x,b)",
+    "antialias_snake(x,alpha,beta,up,down)",
 };
 
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3255,21 +3259,59 @@ struct ggml_tensor * ggml_vsa(
     return out;
 }
 
+struct ggml_tensor * ggml_vsa_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * order,
+        int                   prefix_tiles,
+        int                   keep,
+        struct ggml_tensor  * q_norm,
+        struct ggml_tensor  * k_norm,
+        struct ggml_tensor  * theta,
+        float                 eps) {
+    GGML_ASSERT(ggml_nelements(q_norm) == q->ne[0] && ggml_nelements(k_norm) == k->ne[0]);
+    GGML_ASSERT(theta->ne[0] == 2 && theta->ne[1] == 2 && theta->ne[2] * 2 <= q->ne[0] && theta->ne[3] == q->ne[1]);
+    struct ggml_tensor * out = ggml_vsa(ctx, q, k, v, gate, order, prefix_tiles, keep);
+    out->src[6] = q_norm;
+    out->src[7] = k_norm;
+    out->src[8] = theta;
+    ggml_set_op_params_f32(out, 2, eps);
+    return out;
+}
+
 struct ggml_tensor * ggml_qknorm_rope(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * weight,
         struct ggml_tensor  * theta,
         float                 eps) {
+    return ggml_qknorm_rope_ext(ctx, a, weight, theta, eps, true);
+}
+
+struct ggml_tensor * ggml_qknorm_rope_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * theta,
+        float                 eps,
+        bool                  interleaved) {
     GGML_ASSERT(a->type == GGML_TYPE_F32);
     GGML_ASSERT(!weight || (weight->type == GGML_TYPE_F32 && ggml_nelements(weight) == a->ne[0]));
     GGML_ASSERT(theta->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_nelements(theta) >= a->ne[2] * 2 * a->ne[0]);
+    if (interleaved) {
+        GGML_ASSERT(ggml_nelements(theta) >= a->ne[2] * 2 * a->ne[0]);
+    } else {
+        GGML_ASSERT(theta->ne[0] == 2 && theta->ne[1] == 2 && theta->ne[2] * 2 <= a->ne[0] && theta->ne[3] == a->ne[2]);
+    }
 
     const int64_t ne[3] = { a->ne[0], a->ne[2], a->ne[1] * a->ne[3] };
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
 
     ggml_set_op_params(result, &eps, sizeof(eps));
+    ggml_set_op_params_i32(result, 1, interleaved ? 0 : GGML_ROPE_TYPE_NEOX);
     result->op     = GGML_OP_QKNORM_ROPE;
     result->src[0] = a;
     result->src[1] = weight;
@@ -3470,6 +3512,26 @@ struct ggml_tensor * ggml_gated_residual(
     return result;
 }
 
+bool ggml_modulation_add_segment(struct ggml_tensor * op, int64_t start,
+                                 struct ggml_tensor * scale_or_gate, struct ggml_tensor * shift) {
+    const bool gated = op->op == GGML_OP_GATED_RESIDUAL;
+    GGML_ASSERT(gated || op->op == GGML_OP_MODULATE);
+    GGML_ASSERT(start >= 0 && start <= op->ne[1] && start <= INT32_MAX);
+    GGML_ASSERT(ggml_can_repeat_token_param(scale_or_gate, op) && scale_or_gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(gated ? !shift : ggml_can_repeat_token_param(shift, op) && shift->type == GGML_TYPE_F32);
+    const int stride = gated ? 1 : 2;
+    for (int i = 3, split = 0; i + stride <= GGML_MAX_SRC; i += stride, ++split) {
+        if (!op->src[i]) {
+            GGML_ASSERT(!split || start >= ggml_get_op_params_i32(op, split - 1));
+            ggml_set_op_params_i32(op, split, (int32_t) start);
+            op->src[i] = scale_or_gate;
+            if (!gated) op->src[i + 1] = shift;
+            return true;
+        }
+    }
+    return false;
+}
+
 // ggml_l2_norm
 
 static struct ggml_tensor * ggml_l2_norm_impl(
@@ -3586,6 +3648,19 @@ struct ggml_tensor * ggml_mul_mat_convrot(
         struct ggml_tensor  * weight_scale,
         int32_t               group_size,
         struct ggml_tensor  * activation_tail) {
+    return ggml_mul_mat_convrot_ext(ctx, weight, activation, weight_scale, group_size, activation_tail, GGML_TYPE_F32, false, NULL);
+}
+
+struct ggml_tensor * ggml_mul_mat_convrot_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * activation,
+        struct ggml_tensor  * weight_scale,
+        int32_t               group_size,
+        struct ggml_tensor  * activation_tail,
+        enum ggml_type        result_type,
+        bool                  swiglu,
+        struct ggml_tensor  * bias) {
     GGML_ASSERT(activation->type == GGML_TYPE_F32);
     GGML_ASSERT(weight_scale->type == GGML_TYPE_F32 && ggml_is_vector(weight_scale));
     GGML_ASSERT(weight_scale->ne[0] == weight->ne[1]);
@@ -3599,15 +3674,20 @@ struct ggml_tensor * ggml_mul_mat_convrot(
         GGML_ASSERT(activation->ne[3] == activation_tail->ne[3]);
     }
 
-    const int64_t ne[4] = { weight->ne[1], activation->ne[1], activation->ne[2], activation->ne[3] };
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    GGML_ASSERT(result_type == GGML_TYPE_F32 || (w8 && result_type == GGML_TYPE_F16));
+    GGML_ASSERT(!bias || (w8 && bias->type == GGML_TYPE_F32 && ggml_is_vector(bias) && bias->ne[0] == weight->ne[1]));
+    GGML_ASSERT(!swiglu || (w8 && result_type == GGML_TYPE_F32 && weight->ne[1] % 2 == 0));
+    const int64_t ne[4] = { swiglu ? weight->ne[1] / 2 : weight->ne[1], activation->ne[1], activation->ne[2], activation->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, result_type, 4, ne);
     result->op = GGML_OP_MUL_MAT_CONVROT;
     result->src[0] = weight;
     result->src[1] = activation;
     result->src[2] = weight_scale;
     result->src[3] = activation_tail;
+    result->src[4] = bias;
     ggml_set_op_params_i32(result, 0, group_size);
     ggml_set_op_params_i32(result, 1, w8 ? 8 : 4);
+    ggml_set_op_params_i32(result, 2, swiglu);
     return result;
 }
 
@@ -4892,6 +4972,51 @@ struct ggml_tensor * ggml_im2col_back(
 }
 
 // ggml_conv_1d
+
+struct ggml_tensor * ggml_conv_1d_direct(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * bias,
+        int                   stride,
+        int                   padding,
+        int                   dilation,
+        bool                  transpose) {
+    const int64_t oc = weight->ne[transpose ? 1 : 2];
+    GGML_ASSERT(ggml_is_matrix(x) && weight->ne[transpose ? 2 : 1] == x->ne[1]);
+    GGML_ASSERT(!bias || ggml_nelements(bias) == oc);
+    GGML_ASSERT(stride > 0 && dilation > 0 && padding >= 0);
+    const int64_t nt = transpose ? (x->ne[0] - 1) * stride - 2 * padding + dilation * (weight->ne[0] - 1) + 1
+                                 : ggml_calc_conv_output_size(x->ne[0], weight->ne[0], stride, padding, dilation);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nt, oc);
+    int32_t params[] = { stride, padding, dilation, transpose };
+    ggml_set_op_params(result, params, sizeof(params));
+    result->op     = GGML_OP_CONV_1D_DIRECT;
+    result->src[0] = weight;
+    result->src[1] = x;
+    result->src[2] = bias;
+    return result;
+}
+
+struct ggml_tensor * ggml_antialias_snake(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * alpha,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * up,
+        struct ggml_tensor  * down,
+        float                 eps) {
+    GGML_ASSERT(ggml_is_matrix(x) && ggml_nelements(alpha) == x->ne[1] && ggml_nelements(beta) == x->ne[1]);
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, x);
+    result->op     = GGML_OP_ANTIALIAS_SNAKE;
+    result->src[0] = x;
+    result->src[1] = alpha;
+    result->src[2] = beta;
+    result->src[3] = up;
+    result->src[4] = down;
+    ggml_set_op_params_f32(result, 0, eps);
+    return result;
+}
 
 struct ggml_tensor * ggml_conv_1d(
         struct ggml_context * ctx,
