@@ -1459,14 +1459,15 @@ extern "C" {
             struct ggml_tensor  * theta,
             float                 eps);
 
-    // Split-half mode rotates only the prefix covered by theta [2, 2, pairs, tokens].
+    // With rms_norm enabled, weight is optional. NeoX rotates only the prefix covered by theta [2, 2, pairs, tokens].
     GGML_API struct ggml_tensor * ggml_qknorm_rope_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * weight,
             struct ggml_tensor  * theta,
             float                 eps,
-            bool                  interleaved);
+            int                   mode,
+            bool                  rms_norm);
 
     // group normalize along ne0*ne1*n_groups
     // used in stable-diffusion

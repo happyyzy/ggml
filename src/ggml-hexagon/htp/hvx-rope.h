@@ -4,11 +4,11 @@
 #include "hvx-base.h"
 
 static inline HVX_VectorPair hvx_rope_pair(HVX_Vector x, HVX_Vector y, HVX_VectorPair cs) {
-    HVX_Vector c = Q6_V_lo_W(cs);
-    HVX_Vector s = Q6_V_hi_W(cs);
-    HVX_Vector a = hvx_vec_sub_f32_f32(hvx_vec_mul_f32_f32(x, c), hvx_vec_mul_f32_f32(y, s));
-    HVX_Vector b = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(y, c), hvx_vec_mul_f32_f32(x, s));
-    return Q6_W_vcombine_VV(b, a);
+    const HVX_Vector c = Q6_V_lo_W(cs);
+    const HVX_Vector s = Q6_V_hi_W(cs);
+    const hvx_acc_t a = hvx_acc_sub(hvx_acc_mul_f32(x, c), hvx_acc_mul_f32(y, s));
+    const hvx_acc_t b = hvx_acc_add(hvx_acc_mul_f32(x, s), hvx_acc_mul_f32(y, c));
+    return Q6_W_vcombine_VV(hvx_acc_finish(b), hvx_acc_finish(a));
 }
 
 // Split-half rotary embedding. Theta has one [cos, -sin, sin, cos] matrix per pair.

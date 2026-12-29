@@ -23,7 +23,7 @@ struct qknorm_rope_context {
     uint32_t src_token_stride;
     uint32_t src_batch_stride;
     float epsilon;
-    uint32_t n_threads;
+    bool rms_norm;
 };
 
 static inline void qknorm_rope_pack_theta(float * restrict packed, const float * restrict src, uint32_t head_dim) {
@@ -47,13 +47,8 @@ static inline void qknorm_rope_apply_interleaved(float * restrict dst, const flo
         const HVX_VectorPair x_even_odd = Q6_W_vdeal_VVR(x1, x0, -4);
         const HVX_VectorPair cos_sin = Q6_W_vdeal_VVR(t1, t0, -4);
 
-        const HVX_Vector x0_c = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(x_even_odd), Q6_V_lo_W(cos_sin));
-        const HVX_Vector x0_s = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(x_even_odd), Q6_V_hi_W(cos_sin));
-        const HVX_Vector x1_c = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(x_even_odd), Q6_V_lo_W(cos_sin));
-        const HVX_Vector x1_s = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(x_even_odd), Q6_V_hi_W(cos_sin));
-        const HVX_Vector even = Q6_Vqf32_vsub_Vqf32Vqf32(x0_c, x1_s);
-        const HVX_Vector odd = Q6_Vqf32_vadd_Vqf32Vqf32(x0_s, x1_c);
-        const HVX_VectorPair out = Q6_W_vshuff_VVR(Q6_Vsf_equals_Vqf32(odd), Q6_Vsf_equals_Vqf32(even), -4);
+        const HVX_VectorPair xy = hvx_rope_pair(Q6_V_lo_W(x_even_odd), Q6_V_hi_W(x_even_odd), cos_sin);
+        const HVX_VectorPair out = Q6_W_vshuff_VVR(Q6_V_hi_W(xy), Q6_V_lo_W(xy), -4);
 
         *vo++ = Q6_V_lo_W(out);
         *vo++ = Q6_V_hi_W(out);
@@ -89,7 +84,7 @@ static void qknorm_rope_worker(unsigned int n, unsigned int i, void * data) {
                     hvx_fast_rms_norm_mul_f32((const uint8_t *) src, (const uint8_t *) c->weight,
                                                (uint8_t *) normalized, c->head_dim, c->epsilon);
                     src = normalized;
-                } else if (c->neox_pairs && c->epsilon > 0.f) {
+                } else if (c->rms_norm) {
                     hvx_fast_rms_norm_f32((const uint8_t *) src, (uint8_t *) normalized, c->head_dim, c->epsilon);
                     src = normalized;
                 }
@@ -150,7 +145,7 @@ int op_qknorm_rope(struct htp_ops_context * octx) {
         .src_token_stride = src->nb[2] / sizeof(float),
         .src_batch_stride = src->nb[3] / sizeof(float),
         .epsilon = epsilon,
-        .n_threads = n_threads,
+        .rms_norm = octx->op_params[2] != 0,
     };
 
     work_queue_run(octx->ctx->work_queue, qknorm_rope_worker, &c, n_threads);

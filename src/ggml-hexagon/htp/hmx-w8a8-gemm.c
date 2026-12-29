@@ -171,6 +171,42 @@ static void write_panel(unsigned int nth, unsigned int ith, void* arg) {
     }
 }
 
+struct w8a8_tiling {
+    uint32_t nb;
+    uint32_t wb;
+    uint32_t write_workers;
+    bool long_rows;
+};
+
+static inline struct w8a8_tiling w8a8_select_tiling(uint32_t k, uint32_t n, enum htp_data_type type,
+                                                    bool swiglu, uint32_t threads) {
+    const uint32_t nt = n / TILE_COLS;
+    uint32_t nb       = 3;
+    if (swiglu) {
+        nb = nt % 4 == 0 ? 4 : 2;
+    } else if (type == HTP_TYPE_F16 || (k <= 4096 && n >= 12288)) {
+        nb = 4;
+    } else if (k <= 4096 && n >= 8192) {
+        nb = 8;
+    } else if (k >= 12288 && k < 16384) {
+        nb = 1;
+    } else if (k >= 6144 && k < 12288) {
+        nb = 2;
+    }
+
+    nb = hex_smin(nb, nt);
+    const bool long_rows        = k >= 8192;
+    const bool plain_f32        = !swiglu && type == HTP_TYPE_F32;
+    const bool batch_weights    = k <= 4096 && (n <= 8192 || n >= 12288);
+    const uint32_t weight_batch = batch_weights ? nb : (long_rows ? 1 : 2);
+    return (struct w8a8_tiling) {
+        .nb            = nb,
+        .wb            = swiglu ? nb / 2 : hex_smin(nb, weight_batch),
+        .write_workers = plain_f32 && n >= 12288 ? hex_smin(threads, 4) : threads,
+        .long_rows     = long_rows,
+    };
+}
+
 int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE)
         return HTP_STATUS_OK;
@@ -203,30 +239,15 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     const size_t matrix_scales    = sizeof(float) * n;
     const size_t fixed            = hex_align_up(4 * BIAS_BYTES + matrix_scales + sizeof(int32_t) * n, 2048);
     const uint32_t mt             = (m + 63) / 64;
-    const uint32_t nt             = n / 64;
+    const uint32_t nt             = n / TILE_COLS;
     const bool swiglu             = octx->op_params[2] != 0;
-    uint32_t nb                   = 3;
-    if (swiglu) {
-        nb = nt % 4 == 0 ? 4 : 2;
-    } else if (octx->dst->type == HTP_TYPE_F16 || (k <= 4096 && n >= 12288)) {
-        nb = 4;
-    } else if (k <= 4096 && n >= 8192) {
-        nb = 8;
-    } else if (k >= 12288 && k < 16384) {
-        nb = 1;
-    } else if (k >= 6144 && k < 12288) {
-        nb = 2;
-    }
-    const bool plain_f32         = !swiglu && octx->dst->type == HTP_TYPE_F32;
-    const uint32_t write_workers = plain_f32 && n >= 12288 ? hex_smin(ctx->n_threads, 4) : ctx->n_threads;
-    if (nb > nt)
-        nb = nt;
-    const bool batch_weights    = k <= 4096 && (n <= 8192 || n >= 12288);
-    const uint32_t weight_batch = batch_weights ? nb : (k >= 8192 ? 1 : 2);
-    uint32_t wb                 = swiglu ? nb / 2 : hex_smin(nb, weight_batch);
+
+    const struct w8a8_tiling tiling = w8a8_select_tiling(k, n, octx->dst->type, swiglu, ctx->n_threads);
+    uint32_t nb = tiling.nb;
+    uint32_t wb = tiling.wb;
     while (nb > (swiglu ? 2 : 1) && fixed + a_bytes_per_tile + 2 * nb * tile_bytes + 2 * wb * b_stride > ctx->vtcm_size) {
         nb /= 2;
-        wb = swiglu ? nb / 2 : hex_smin(nb, weight_batch);
+        wb = swiglu ? nb / 2 : hex_smin(nb, wb);
     }
     const size_t overhead       = fixed + 2 * wb * b_stride;
     const size_t row_tile_bytes = a_bytes_per_tile + 2 * nb * tile_bytes;
@@ -267,8 +288,8 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
     // Use the unfilled end of the activation panel as scratch for long rows.
     const size_t prefetch_scratch_bytes = ctx->n_threads * 8 * sizeof(float) * k;
     const size_t prepare_space          = (uint8_t*)row_scales - a_buf;
-    const bool split_prepare            = group_size == 256 && k >= 8192 &&
-                               available < prefetch_scratch_bytes && prepare_space >= prefetch_scratch_bytes + a_stride;
+    const bool split_prepare            = group_size == 256 && tiling.long_rows &&
+                                          available < prefetch_scratch_bytes && prepare_space >= prefetch_scratch_bytes + a_stride;
     if (!split_prepare) {
         dma_queue_push_single_1d(dma, dma_make_ptr(b_buf[0], b), wb * b_stride);
     }
@@ -357,7 +378,7 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
                         slice.dst += (size_t)first * TILE_ROWS * slice.stride;
                         slice.row_scales += first * TILE_ROWS;
                         slice.rows = hex_smin(rows - first * TILE_ROWS, (end - first) * TILE_ROWS);
-                        work_queue_run(ctx->work_queue, write_panel, &slice, write_workers);
+                        work_queue_run(ctx->work_queue, write_panel, &slice, tiling.write_workers);
                     }
                 }
                 hmx_queue_pop(ctx->hmx_queue);
@@ -368,7 +389,7 @@ int op_matmul_convrot_w8a8(struct htp_ops_context* octx) {
         if (!split_prepare && i + mb < mt) {
             dma_queue_push_single_1d(dma, dma_make_ptr(b_buf[0], b), wb * b_stride);
         }
-        work_queue_run(ctx->work_queue, write_panel, &previous, write_workers);
+        work_queue_run(ctx->work_queue, write_panel, &previous, tiling.write_workers);
     }
     return HTP_STATUS_OK;
 }

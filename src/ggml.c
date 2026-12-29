@@ -3288,7 +3288,7 @@ struct ggml_tensor * ggml_qknorm_rope(
         struct ggml_tensor  * weight,
         struct ggml_tensor  * theta,
         float                 eps) {
-    return ggml_qknorm_rope_ext(ctx, a, weight, theta, eps, true);
+    return ggml_qknorm_rope_ext(ctx, a, weight, theta, eps, GGML_ROPE_TYPE_NORMAL, weight != NULL);
 }
 
 struct ggml_tensor * ggml_qknorm_rope_ext(
@@ -3297,13 +3297,15 @@ struct ggml_tensor * ggml_qknorm_rope_ext(
         struct ggml_tensor  * weight,
         struct ggml_tensor  * theta,
         float                 eps,
-        bool                  interleaved) {
+        int                   mode,
+        bool                  rms_norm) {
     GGML_ASSERT(a->type == GGML_TYPE_F32);
-    GGML_ASSERT(!weight || (weight->type == GGML_TYPE_F32 && ggml_nelements(weight) == a->ne[0]));
+    GGML_ASSERT(!weight || (rms_norm && weight->type == GGML_TYPE_F32 && ggml_nelements(weight) == a->ne[0]));
     GGML_ASSERT(theta->type == GGML_TYPE_F32);
-    if (interleaved) {
+    if (mode == GGML_ROPE_TYPE_NORMAL) {
         GGML_ASSERT(ggml_nelements(theta) >= a->ne[2] * 2 * a->ne[0]);
     } else {
+        GGML_ASSERT(mode == GGML_ROPE_TYPE_NEOX);
         GGML_ASSERT(theta->ne[0] == 2 && theta->ne[1] == 2 && theta->ne[2] * 2 <= a->ne[0] && theta->ne[3] == a->ne[2]);
     }
 
@@ -3311,7 +3313,8 @@ struct ggml_tensor * ggml_qknorm_rope_ext(
     struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
 
     ggml_set_op_params(result, &eps, sizeof(eps));
-    ggml_set_op_params_i32(result, 1, interleaved ? 0 : GGML_ROPE_TYPE_NEOX);
+    ggml_set_op_params_i32(result, 1, mode);
+    ggml_set_op_params_i32(result, 2, rms_norm);
     result->op     = GGML_OP_QKNORM_ROPE;
     result->src[0] = a;
     result->src[1] = weight;

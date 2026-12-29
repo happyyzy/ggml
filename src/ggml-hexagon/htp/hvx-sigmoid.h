@@ -33,9 +33,6 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f32_v79(HVX_Vector v) {
     v2 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(v2, xx), x);
 
     HVX_Vector v3 = Q6_Vsf_vadd_VsfVsf(v2, v1);
-    HVX_Vector v3_exponent = Q6_Vw_vasl_VwR(v3, 1);
-    v3_exponent = Q6_Vuw_vlsr_VuwR(v3_exponent, 24);
-    v3_exponent = Q6_Vw_vadd_VwVw(in_int, v3_exponent);
     v3 = Q6_Vw_vaslacc_VwVwR(v3, in_int, 24);
 
     const HVX_Vector v4 = Q6_Vsf_vsub_VsfVsf(v2, v1);
@@ -62,11 +59,8 @@ static inline HVX_Vector hvx_vec_fast_sigmoid_f32(HVX_Vector v) {
     v2            = Q6_Vqf32_vmpy_Vqf32Vqf32(v2, xx);
     v2            = Q6_Vqf32_vadd_Vqf32Vqf32(v2, x);
 
-    HVX_Vector v3          = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(v2, v1));
-    HVX_Vector v3_exponent = Q6_Vw_vasl_VwR(v3, 1);
-    v3_exponent            = Q6_Vuw_vlsr_VuwR(v3_exponent, 24);
-    v3_exponent            = Q6_Vw_vadd_VwVw(in_int, v3_exponent);
-    v3                     = Q6_Vw_vaslacc_VwVwR(v3, in_int, 24);
+    HVX_Vector v3 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(v2, v1));
+    v3 = Q6_Vw_vaslacc_VwVwR(v3, in_int, 24);
 
     HVX_Vector v4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_Vqf32Vqf32(v2, v1));
     HVX_Vector v5 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v3, v4));

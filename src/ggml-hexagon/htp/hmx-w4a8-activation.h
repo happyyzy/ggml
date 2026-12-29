@@ -22,15 +22,23 @@ struct w4a8_activations {
     uint32_t group_size;
 };
 
-static inline void convrot4(HVX_Vector *a, HVX_Vector *b, HVX_Vector *c, HVX_Vector *d, bool ieee_input) {
-    const HVX_Vector ab = ieee_input ? Q6_Vqf32_vadd_VsfVsf(*a, *b) : Q6_Vqf32_vadd_Vqf32Vqf32(*a, *b);
-    const HVX_Vector cd = ieee_input ? Q6_Vqf32_vadd_VsfVsf(*c, *d) : Q6_Vqf32_vadd_Vqf32Vqf32(*c, *d);
-    const HVX_Vector ab_diff = ieee_input ? Q6_Vqf32_vsub_VsfVsf(*a, *b) : Q6_Vqf32_vsub_Vqf32Vqf32(*a, *b);
-    const HVX_Vector cd_diff = ieee_input ? Q6_Vqf32_vsub_VsfVsf(*c, *d) : Q6_Vqf32_vsub_Vqf32Vqf32(*c, *d);
-    *a = Q6_Vqf32_vadd_Vqf32Vqf32(ab, cd_diff);
-    *b = Q6_Vqf32_vsub_Vqf32Vqf32(ab, cd_diff);
-    *c = Q6_Vqf32_vadd_Vqf32Vqf32(cd, ab_diff);
-    *d = Q6_Vqf32_vsub_Vqf32Vqf32(cd, ab_diff);
+static inline void convrot4_finish(HVX_Vector *v, unsigned stride, HVX_Vector ab, HVX_Vector cd,
+                                   HVX_Vector ab_diff, HVX_Vector cd_diff) {
+    v[0]          = Q6_Vqf32_vadd_Vqf32Vqf32(ab, cd_diff);
+    v[stride]     = Q6_Vqf32_vsub_Vqf32Vqf32(ab, cd_diff);
+    v[2 * stride] = Q6_Vqf32_vadd_Vqf32Vqf32(cd, ab_diff);
+    v[3 * stride] = Q6_Vqf32_vsub_Vqf32Vqf32(cd, ab_diff);
+}
+
+static inline void convrot4_f32(HVX_Vector *v, unsigned stride) {
+    const HVX_Vector a = v[0], b = v[stride], c = v[2 * stride], d = v[3 * stride];
+    convrot4_finish(v, stride, Q6_Vqf32_vadd_VsfVsf(a, b), Q6_Vqf32_vadd_VsfVsf(c, d),
+                    Q6_Vqf32_vsub_VsfVsf(a, b), Q6_Vqf32_vsub_VsfVsf(c, d));
+}
+
+static inline void convrot4_qf32(HVX_Vector *v) {
+    convrot4_finish(v, 1, Q6_Vqf32_vadd_Vqf32Vqf32(v[0], v[1]), Q6_Vqf32_vadd_Vqf32Vqf32(v[2], v[3]),
+                    Q6_Vqf32_vsub_Vqf32Vqf32(v[0], v[1]), Q6_Vqf32_vsub_Vqf32Vqf32(v[2], v[3]));
 }
 
 static inline void deal_four_words(HVX_Vector *v) {
@@ -56,27 +64,29 @@ static inline void shuffle_four_words(HVX_Vector *v) {
 }
 
 static inline void convrot_low_radices(HVX_Vector *v, uint32_t group_size) {
-    // Keep the transposed order until the four U8 rows can be shuffled together.
-    deal_four_words(v);
-    convrot4(&v[0], &v[1], &v[2], &v[3], group_size < 64);
-    deal_four_words(v);
-    if (group_size >= 16) {
-        convrot4(&v[0], &v[1], &v[2], &v[3], false);
-    }
-}
-
-static inline void convrot_stride16(HVX_Vector *v, uint32_t group_size) {
     const HVX_VectorPair ab = Q6_W_vdeal_VVR(v[2], v[0], -64);
     const HVX_VectorPair cd = Q6_W_vdeal_VVR(v[3], v[1], -64);
-    HVX_Vector a = Q6_V_lo_W(ab), b = Q6_V_hi_W(ab);
-    HVX_Vector c = Q6_V_lo_W(cd), d = Q6_V_hi_W(cd);
-    if (group_size >= 64) {
-        convrot4(&a, &b, &c, &d, group_size == 64);
+    v[0] = Q6_V_lo_W(ab);
+    v[1] = Q6_V_hi_W(ab);
+    v[2] = Q6_V_lo_W(cd);
+    v[3] = Q6_V_hi_W(cd);
+
+    if (group_size == 256) {
+        convrot4_qf32(v);
+    } else if (group_size == 64) {
+        convrot4_f32(v, 1);
     }
-    v[0] = a;
-    v[1] = b;
-    v[2] = c;
-    v[3] = d;
+    // Keep the transposed order until the four U8 rows can be shuffled together.
+    deal_four_words(v);
+    if (group_size >= 64) {
+        convrot4_qf32(v);
+    } else {
+        convrot4_f32(v, 1);
+    }
+    deal_four_words(v);
+    if (group_size >= 16) {
+        convrot4_qf32(v);
+    }
 }
 
 static inline HVX_Vector convrot_block(HVX_Vector *block, HVX_Vector max_abs, uint32_t group_size) {
@@ -85,11 +95,9 @@ static inline HVX_Vector convrot_block(HVX_Vector *block, HVX_Vector max_abs, ui
     #pragma unroll
     for (unsigned i = 0; i < 8; ++i) v[i] = block[i];
     if (group_size == 256) {
-        convrot4(&v[0], &v[2], &v[4], &v[6], true);
-        convrot4(&v[1], &v[3], &v[5], &v[7], true);
+        convrot4_f32(v, 2);
+        convrot4_f32(v + 1, 2);
     }
-    convrot_stride16(v, group_size);
-    convrot_stride16(v + 4, group_size);
     convrot_low_radices(v, group_size);
     convrot_low_radices(v + 4, group_size);
 

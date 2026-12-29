@@ -198,30 +198,16 @@ struct group_norm_state {
 };
 
 struct group_norm_accum {
-    HVX_Vector sum[4];
-    HVX_Vector square[4];
+    hvx_acc_t sum[4];
+    hvx_acc_t square[4];
 };
 
 typedef void (*group_norm_accumulate_fn)(struct group_norm_accum *, const void *, uint32_t);
 typedef void (*group_norm_transform_fn)(const struct group_norm_state *, uint32_t, uint32_t, const void *, void *, uint32_t, HVX_Vector, HVX_Vector);
 
-static inline void group_norm_accum_init(struct group_norm_accum * acc) {
-    const HVX_Vector zero = Q6_V_vzero();
-    for (int i = 0; i < 4; ++i) {
-        acc->sum[i] = zero;
-        acc->square[i] = zero;
-    }
-}
-
 static inline void group_norm_accumulate_vector(struct group_norm_accum * acc, int lane, HVX_Vector x) {
-#if __HVX_ARCH__ >= 79
-    acc->sum[lane] = Q6_Vsf_vadd_VsfVsf(acc->sum[lane], x);
-    acc->square[lane] = Q6_Vsf_vadd_VsfVsf(acc->square[lane], Q6_Vsf_vmpy_VsfVsf(x, x));
-#else
-    const HVX_Vector zero = Q6_V_vzero();
-    acc->sum[lane] = Q6_Vqf32_vadd_Vqf32Vqf32(acc->sum[lane], Q6_Vqf32_vadd_VsfVsf(x, zero));
-    acc->square[lane] = Q6_Vqf32_vadd_Vqf32Vqf32(acc->square[lane], Q6_Vqf32_vmpy_VsfVsf(x, x));
-#endif
+    acc->sum[lane] = hvx_acc_add_f32(acc->sum[lane], x);
+    acc->square[lane] = hvx_acc_add(acc->square[lane], hvx_acc_mul_f32(x, x));
 }
 
 static inline __attribute__((always_inline)) void group_norm_accumulate_f32(struct group_norm_accum * acc, const void * data, uint32_t n) {
@@ -240,63 +226,36 @@ static inline __attribute__((always_inline)) void group_norm_accumulate_f32(stru
     }
 }
 
+static inline void group_norm_accumulate_pair(struct group_norm_accum * acc, int lane, HVX_Vector x) {
+    const HVX_VectorPair pair = hvx_vec_f16_to_f32(x);
+    group_norm_accumulate_vector(acc, lane, Q6_V_lo_W(pair));
+    group_norm_accumulate_vector(acc, lane + 1, Q6_V_hi_W(pair));
+}
+
 static inline __attribute__((always_inline)) void group_norm_accumulate_f16(struct group_norm_accum * acc, const void * data, uint32_t n) {
-    const __fp16 * src = (const __fp16 *) data;
+    const HVX_UVector * src = (const HVX_UVector *) data;
     const uint32_t nvec = n / 64u;
     uint32_t i = 0;
 
     for (; i + 1u < nvec; i += 2u) {
-        const HVX_VectorPair p0 = hvx_vec_f16_to_f32(hvx_vmemu(src + (size_t) i * 64u));
-        const HVX_VectorPair p1 = hvx_vec_f16_to_f32(hvx_vmemu(src + (size_t) (i + 1u) * 64u));
-        const HVX_Vector x0 = Q6_V_lo_W(p0);
-        const HVX_Vector x1 = Q6_V_hi_W(p0);
-        const HVX_Vector x2 = Q6_V_lo_W(p1);
-        const HVX_Vector x3 = Q6_V_hi_W(p1);
-        acc->sum[0] = hvx_vec_add_f32_f32(acc->sum[0], x0);
-        acc->sum[1] = hvx_vec_add_f32_f32(acc->sum[1], x1);
-        acc->sum[2] = hvx_vec_add_f32_f32(acc->sum[2], x2);
-        acc->sum[3] = hvx_vec_add_f32_f32(acc->sum[3], x3);
-        acc->square[0] = hvx_vec_add_f32_f32(acc->square[0], hvx_vec_mul_f32_f32(x0, x0));
-        acc->square[1] = hvx_vec_add_f32_f32(acc->square[1], hvx_vec_mul_f32_f32(x1, x1));
-        acc->square[2] = hvx_vec_add_f32_f32(acc->square[2], hvx_vec_mul_f32_f32(x2, x2));
-        acc->square[3] = hvx_vec_add_f32_f32(acc->square[3], hvx_vec_mul_f32_f32(x3, x3));
+        group_norm_accumulate_pair(acc, 0, src[i]);
+        group_norm_accumulate_pair(acc, 2, src[i + 1]);
     }
     if (i < nvec) {
-        const HVX_VectorPair p = hvx_vec_f16_to_f32(hvx_vmemu(src + (size_t) i * 64u));
-        const HVX_Vector x0 = Q6_V_lo_W(p);
-        const HVX_Vector x1 = Q6_V_hi_W(p);
-        acc->sum[0] = hvx_vec_add_f32_f32(acc->sum[0], x0);
-        acc->sum[1] = hvx_vec_add_f32_f32(acc->sum[1], x1);
-        acc->square[0] = hvx_vec_add_f32_f32(acc->square[0], hvx_vec_mul_f32_f32(x0, x0));
-        acc->square[1] = hvx_vec_add_f32_f32(acc->square[1], hvx_vec_mul_f32_f32(x1, x1));
+        group_norm_accumulate_pair(acc, 0, src[i]);
     }
 
     const uint32_t tail = n % 64u;
     if (tail) {
-        HVX_Vector x = hvx_vmemu(src + (size_t) nvec * 64u);
-        x = Q6_V_vmux_QVV(Q6_Q_vsetq2_R(tail * sizeof(__fp16)), x, Q6_V_vzero());
-        const HVX_VectorPair p = hvx_vec_f16_to_f32(x);
-        const HVX_Vector x0 = Q6_V_lo_W(p);
-        const HVX_Vector x1 = Q6_V_hi_W(p);
-        acc->sum[0] = hvx_vec_add_f32_f32(acc->sum[0], x0);
-        acc->sum[1] = hvx_vec_add_f32_f32(acc->sum[1], x1);
-        acc->square[0] = hvx_vec_add_f32_f32(acc->square[0], hvx_vec_mul_f32_f32(x0, x0));
-        acc->square[1] = hvx_vec_add_f32_f32(acc->square[1], hvx_vec_mul_f32_f32(x1, x1));
+        const HVX_VectorPred valid = Q6_Q_vsetq2_R(tail * sizeof(__fp16));
+        group_norm_accumulate_pair(acc, 0, Q6_V_vmux_QVV(valid, src[nvec], Q6_V_vzero()));
     }
 }
 
-static inline void group_norm_accum_finish(const struct group_norm_accum * acc, uint32_t n, float * mean, float * mean_square) {
-#if __HVX_ARCH__ >= 79
-    const HVX_Vector sum = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(acc->sum[0], acc->sum[1]), Q6_Vsf_vadd_VsfVsf(acc->sum[2], acc->sum[3]));
-    const HVX_Vector square = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vadd_VsfVsf(acc->square[0], acc->square[1]), Q6_Vsf_vadd_VsfVsf(acc->square[2], acc->square[3]));
-    *mean = hvx_vec_get_f32(hvx_vec_reduce_sum_f32(sum)) / (float) n;
-    *mean_square = hvx_vec_get_f32(hvx_vec_reduce_sum_f32(square)) / (float) n;
-#else
-    const HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(acc->sum[0], acc->sum[1]), Q6_Vqf32_vadd_Vqf32Vqf32(acc->sum[2], acc->sum[3]));
-    const HVX_Vector square = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(acc->square[0], acc->square[1]), Q6_Vqf32_vadd_Vqf32Vqf32(acc->square[2], acc->square[3]));
-    *mean = hvx_vec_get_f32(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(sum))) / (float) n;
-    *mean_square = hvx_vec_get_f32(hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(square))) / (float) n;
-#endif
+static inline float group_norm_sum(const hvx_acc_t lanes[4]) {
+    const hvx_acc_t lo = hvx_acc_add(lanes[0], lanes[1]);
+    const hvx_acc_t hi = hvx_acc_add(lanes[2], lanes[3]);
+    return hvx_vec_get_f32(hvx_vec_reduce_sum_f32(hvx_acc_finish(hvx_acc_add(lo, hi))));
 }
 
 static inline void group_norm_dma_push(dma_queue * queue, void * dst, const void * src, uint32_t bytes) {
@@ -312,8 +271,7 @@ static inline __attribute__((always_inline)) void group_norm_stats_dma(const str
         group_norm_dma_push(queue, slots[i], (const uint8_t *) src + (size_t) i * chunk * st->element_size, count * st->element_size);
     }
 
-    struct group_norm_accum acc;
-    group_norm_accum_init(&acc);
+    struct group_norm_accum acc = {0};
     for (uint32_t i = 0; i < chunks; ++i) {
         const uint32_t count = hex_smin(n - i * chunk, chunk);
         const dma_ptr ready = dma_queue_pop(queue);
@@ -325,7 +283,8 @@ static inline __attribute__((always_inline)) void group_norm_stats_dma(const str
         }
     }
     dma_queue_flush(queue);
-    group_norm_accum_finish(&acc, n, mean, mean_square);
+    *mean = group_norm_sum(acc.sum) / (float) n;
+    *mean_square = group_norm_sum(acc.square) / (float) n;
 }
 
 static inline __attribute__((always_inline)) void group_norm_transform_f32(const struct group_norm_state * st, uint32_t channel0, uint32_t group_offset, const void * src_data, void * dst_data, uint32_t n, HVX_Vector mean, HVX_Vector inv_std) {

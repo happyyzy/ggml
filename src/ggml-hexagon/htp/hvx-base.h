@@ -204,6 +204,10 @@ static inline HVX_VectorPair hvx_vec_mpyacc_f32_f16(HVX_VectorPair acc, HVX_Vect
 
 #endif
 
+// Keep intermediate sums and products in QF32 before v79, IEEE FP32 otherwise.
+// The distinct type makes conversion back to an IEEE vector explicit.
+typedef struct { HVX_Vector v; } hvx_acc_t;
+
 #if __HVX_ARCH__ < 79
 
 static inline HVX_Vector hvx_vec_add_f16_f16(HVX_Vector a, HVX_Vector b)
@@ -241,8 +245,24 @@ static inline HVX_Vector hvx_vec_sub_f32_f32(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
 }
 
-static inline HVX_Vector hvx_vec_mul_f32_f32(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+static inline hvx_acc_t hvx_acc_mul_f32(HVX_Vector a, HVX_Vector b) {
+    return (hvx_acc_t) { Q6_Vqf32_vmpy_VsfVsf(a, b) };
+}
+
+static inline hvx_acc_t hvx_acc_add_f32(hvx_acc_t a, HVX_Vector b) {
+    return (hvx_acc_t) { Q6_Vqf32_vadd_Vqf32Vsf(a.v, b) };
+}
+
+static inline hvx_acc_t hvx_acc_add(hvx_acc_t a, hvx_acc_t b) {
+    return (hvx_acc_t) { Q6_Vqf32_vadd_Vqf32Vqf32(a.v, b.v) };
+}
+
+static inline hvx_acc_t hvx_acc_sub(hvx_acc_t a, hvx_acc_t b) {
+    return (hvx_acc_t) { Q6_Vqf32_vsub_Vqf32Vqf32(a.v, b.v) };
+}
+
+static inline HVX_Vector hvx_acc_finish(hvx_acc_t a) {
+    return Q6_Vsf_equals_Vqf32(a.v);
 }
 
 #else
@@ -270,11 +290,31 @@ static inline HVX_Vector hvx_vec_sub_f32_f32(HVX_Vector a, HVX_Vector b) {
     return Q6_Vsf_vsub_VsfVsf(a, b);
 }
 
-static inline HVX_Vector hvx_vec_mul_f32_f32(HVX_Vector a, HVX_Vector b) {
-    return Q6_Vsf_vmpy_VsfVsf(a, b);
+static inline hvx_acc_t hvx_acc_mul_f32(HVX_Vector a, HVX_Vector b) {
+    return (hvx_acc_t) { Q6_Vsf_vmpy_VsfVsf(a, b) };
+}
+
+static inline hvx_acc_t hvx_acc_add_f32(hvx_acc_t a, HVX_Vector b) {
+    return (hvx_acc_t) { hvx_vec_add_f32_f32(a.v, b) };
+}
+
+static inline hvx_acc_t hvx_acc_add(hvx_acc_t a, hvx_acc_t b) {
+    return hvx_acc_add_f32(a, b.v);
+}
+
+static inline hvx_acc_t hvx_acc_sub(hvx_acc_t a, hvx_acc_t b) {
+    return (hvx_acc_t) { hvx_vec_sub_f32_f32(a.v, b.v) };
+}
+
+static inline HVX_Vector hvx_acc_finish(hvx_acc_t a) {
+    return a.v;
 }
 
 #endif // __HVX_ARCH__ < 79
+
+static inline HVX_Vector hvx_vec_mul_f32_f32(HVX_Vector a, HVX_Vector b) {
+    return hvx_acc_finish(hvx_acc_mul_f32(a, b));
+}
 
 static inline HVX_Vector hvx_vec_load_act_tile(const uint8_t * y_q, uint32_t kt, HVX_Vector * v_act_all) {
     if (kt % 4 == 0) {
